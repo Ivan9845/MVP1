@@ -1,0 +1,4 @@
+// Настраивает Python-терминалы VS Code для использования переменных из .env.
+{
+    "python.terminal.useEnvFile": true
+}

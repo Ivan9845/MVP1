@@ -1,0 +1,232 @@
+# Проверяет вложенные ресурсы, устаревшие права и конкурентный отзыв доступа.
+import asyncio
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.orm import joinedload, lazyload
+from test_access import context
+from test_access import security_data as security_data
+
+from app.auth import users
+from app.db.access import lock_request_context
+from app.db.errors import NotFound, PermissionDenied
+from app.db.models import (
+    Achievement,
+    ImportSource,
+    Product,
+    Rule,
+    Sale,
+    Salesman,
+    Store,
+    StoreSelector,
+)
+
+
+# Проверяет create/update и смену группы для всех основных CRUD-ресурсов.
+@pytest.mark.parametrize(
+    "resource,model",
+    [
+        ("stores", Store),
+        ("stores/selector", StoreSelector),
+        ("products", Product),
+        ("sales", Sale),
+        ("salesmen", Salesman),
+    ],
+)
+async def test_create_and_update_access_for_all_crud_resources(
+    raw_client, auth_headers, auth_users, security_data, resource, model
+):
+    group_a, group_b, _ = auth_users["groups"]
+    if model is Store:
+        data = {"address": "New own store", "group_id": group_a}
+    elif model is StoreSelector:
+        data = {"name": "New selector", "group_id": group_a, "stores": [security_data[Store][0]]}
+    elif model is Sale:
+        data = {
+            "dt": "2026-10-01T00:00:00Z",
+            "group_id": group_a,
+            "product_id": security_data[Product][0],
+            "stores": [security_data[Store][0]],
+        }
+    else:
+        data = {
+            "name": "New own record",
+            "group_id": group_a,
+            "store_selector_id": security_data[StoreSelector][0],
+        }
+    created = await raw_client.post("/" + resource, json=data, headers=auth_headers())
+    assert created.status_code == 201, created.text
+    denied = await raw_client.post(
+        "/" + resource, json={**data, "group_id": group_b}, headers=auth_headers()
+    )
+    assert denied.status_code == 403, denied.text
+    path = f"/{resource}/{security_data[model][1]}"
+    before = (await raw_client.get(path, headers=auth_headers("operator.personal"))).json()
+    denied = await raw_client.put(path, json=data, headers=auth_headers())
+    assert denied.status_code == 404, denied.text
+    assert (await raw_client.get(path, headers=auth_headers("operator.personal"))).json() == before
+
+
+# Проверяет защиту вложенных записей и объектов из кэша через права родителей.
+async def test_nested_writes_and_cached_children_cannot_bypass_parents(
+    db, auth_users, security_data, raw_client, auth_headers
+):
+    assert (
+        await raw_client.post(
+            f"/stores/{security_data[Store][1]}/rules",
+            json={"rules": ["Forbidden"]},
+            headers=auth_headers(),
+        )
+    ).status_code == 404
+    assert (
+        await raw_client.post(
+            f"/salesmen/{security_data[Salesman][1]}/achievements",
+            json={"description": "Forbidden"},
+            headers=auth_headers(),
+        )
+    ).status_code == 404
+    for model, fk, parent_id in (
+        (
+            Rule,
+            "rules_list_id",
+            security_data[Rule.__mapper__.relationships["rules_list"].mapper.class_][1],
+        ),
+        (Achievement, "salesman_id", security_data[Salesman][1]),
+    ):
+        async with db.session(context(auth_users, "user_a")) as session:
+            value = model(
+                **{fk: parent_id, "rule" if model is Rule else "description": "Forbidden"}
+            )
+            session.add(value)
+            with pytest.raises(NotFound):
+                await session.flush()
+    for model in (Store, Rule, Achievement):
+        async with db.system_session() as session:
+            value = await session.get(model, security_data[model][1])
+            session.expunge(value)
+        async with db.session(context(auth_users, "user_a")) as session:
+            session.add(value)
+            with pytest.raises(NotFound):
+                await session.get(model, value.id)
+
+
+# Проверяет доступ при разных загрузках связей и повторном использовании пула.
+async def test_joinedload_lazyload_pool_reuse_and_nested_expiration(
+    db, auth_users, security_data, raw_client, auth_headers
+):
+    async with db.session(context(auth_users, "user_a")) as session:
+        loaded = (
+            (await session.execute(select(StoreSelector).options(joinedload(StoreSelector.stores))))
+            .unique()
+            .scalars()
+            .all()
+        )
+        assert [row.id for row in loaded] == security_data[StoreSelector][:1]
+        lazy = await session.scalar(
+            select(Sale).where(Sale.id == security_data[Sale][0]).options(lazyload(Sale.stores))
+        )
+        assert (
+            await session.run_sync(lambda sync: [store.id for store in lazy.stores])
+            == security_data[Store][:1]
+        )
+        rule = await session.get(Rule, security_data[Rule][0])
+        session.expire(rule, ["rule"])
+        assert await session.run_sync(lambda sync: rule.rule) == "Rule 0"
+    for name, total in (
+        ("user_a", 1),
+        ("user_b", 1),
+        ("user_empty", 0),
+        ("operator.personal", 3),
+        ("user_ab", 2),
+        ("user_a", 1),
+    ):
+        response = await raw_client.get("/stores", headers=auth_headers(name))
+        assert response.json()["total"] == total
+
+
+# Проверяет admin-доступ к источникам и сохранение прежней ссылки на источник продажи.
+async def test_import_metadata_is_admin_only_and_source_reference_can_be_preserved(
+    db, auth_users, security_data, raw_client, auth_headers
+):
+    async with db.system_session() as session:
+        source = ImportSource(filename="private.csv")
+        session.add(source)
+        await session.flush()
+        sale = await session.get(Sale, security_data[Sale][0])
+        sale.import_source_id = source.id
+        await session.commit()
+        source_id = source.id
+    async with db.session(context(auth_users, "user_a")) as session:
+        assert await session.get(ImportSource, source_id) is None
+        assert list(await session.scalars(select(ImportSource.filename))) == []
+    data = {
+        "dt": "2026-10-01T00:00:00Z",
+        "group_id": auth_users["groups"][0],
+        "product_id": security_data[Product][0],
+        "import_source_id": source_id,
+        "stores": security_data[Store][:1],
+    }
+    response = await raw_client.put(
+        f"/sales/{security_data[Sale][0]}", json=data, headers=auth_headers()
+    )
+    assert response.status_code == 200, response.text
+    assert (await raw_client.post("/sales", json=data, headers=auth_headers())).status_code == 403
+
+
+# Проверяет, что отзыв групп ждёт завершения активной транзакции пользователя.
+async def test_admin_membership_revocation_waits_for_active_write_transaction(
+    db, auth_users, security_data, monkeypatch
+):
+    actor = context(auth_users, "user_a")
+    admin = context(auth_users, "operator.personal")
+    target_pid = asyncio.Future()
+    original = users._lock_actor
+
+    # Запоминает PID соединения admin-операции для наблюдения блокировки PostgreSQL.
+    async def record_pid(session, ctx):
+        await original(session, ctx)
+        target_pid.set_result(await session.scalar(text("SELECT pg_backend_pid()")))
+
+    monkeypatch.setattr(users, "_lock_actor", record_pid)
+    async with db.session(actor) as session:
+        await lock_request_context(session)
+        store = await session.get(Store, security_data[Store][0])
+        store.address = "Committed before revocation"
+        pending = asyncio.create_task(users.change_groups(db, admin, actor.user_id, []))
+        try:
+            pid = await asyncio.wait_for(target_pid, 5)
+            for _ in range(100):
+                async with db.system_session() as observer:
+                    waiting = await observer.scalar(
+                        text("SELECT wait_event_type FROM pg_stat_activity WHERE pid=:pid"),
+                        {"pid": pid},
+                    )
+                if waiting == "Lock":
+                    break
+                await asyncio.sleep(0.01)
+            assert waiting == "Lock" and not pending.done()
+            await session.commit()
+            result = await asyncio.wait_for(pending, 5)
+            assert result.groups == []
+        finally:
+            await session.rollback()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
+# Проверяет отказ записи со старым контекстом после отзыва групп и нового flush.
+async def test_flush_after_commit_rechecks_revoked_membership(db, auth_users, security_data):
+    actor = context(auth_users, "user_a")
+    admin = context(auth_users, "operator.personal")
+    async with db.session(actor) as session:
+        store = await session.get(Store, security_data[Store][0])
+        store.address = "Before revocation"
+        await session.commit()
+        await users.change_groups(db, admin, actor.user_id, [])
+        store.address = "Denied after revocation"
+        with pytest.raises(PermissionDenied):
+            await session.commit()
+    async with db.system_session() as session:
+        store = await session.get(Store, security_data[Store][0])
+        assert store.address == "Before revocation"

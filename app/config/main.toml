@@ -1,0 +1,21 @@
+# Настройки FastAPI, result-subscriber и SSE. Секреты и URL подключений задаются в .env.
+app_name = "Backend MVP"
+environment = "development"
+upload_dir = "var/uploads"
+
+# Время жизни JWT в минутах и ограниченная очередь каждого SSE-подключения.
+jwt_expire_minutes = 30
+sse_queue_size = 100
+sse_keepalive_seconds = 15.0
+
+# Ограничение загрузки CSV в API; обработка файла настраивается в workers.toml.
+import_max_file_size_mb = 200
+
+# RabbitMQ для публикации заданий и приёма результатов внутри процесса API.
+rabbitmq_prefetch = 10
+rabbitmq_publish_timeout = 5.0
+rabbitmq_retry_delay = 3.0
+rabbitmq_graceful_timeout = 10.0
+
+# Личный логин dev-admin; его пароль хранится только в .env.
+demo_admin_name = "dev.operator"

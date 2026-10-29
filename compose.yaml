@@ -1,0 +1,89 @@
+# Запускает dev-инфраструктуру и API/workers с общим каталогом загрузок.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: mvp
+      POSTGRES_PASSWORD: mvp-local-only
+      POSTGRES_DB: mvp_dev
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mvp -d mvp_dev"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: mvp
+      RABBITMQ_DEFAULT_PASS: mvp-local-only
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  backend:
+    profiles: ["app"]
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://mvp:mvp-local-only@postgres:5432/mvp_dev
+      ENVIRONMENT: development
+      UPLOAD_DIR: /code/var/uploads
+      RABBITMQ_URL: amqp://mvp:mvp-local-only@rabbitmq:5672/
+    volumes:
+      - uploads_data:/code/var/uploads
+      - ./app/config/main.toml:/code/app/config/main.toml:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  echo-worker:
+    profiles: ["app"]
+    build: .
+    env_file: .env
+    environment:
+      RABBITMQ_URL: amqp://mvp:mvp-local-only@rabbitmq:5672/
+    command: ["python", "-m", "app.echo_worker"]
+    volumes:
+      - ./app/config/workers.toml:/code/app/config/workers.toml:ro
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  import-worker:
+    profiles: ["app"]
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://mvp:mvp-local-only@postgres:5432/mvp_dev
+      RABBITMQ_URL: amqp://mvp:mvp-local-only@rabbitmq:5672/
+      UPLOAD_DIR: /code/var/uploads
+    command: ["python", "-m", "app.import_worker"]
+    volumes:
+      - uploads_data:/code/var/uploads
+      - ./app/config/workers.toml:/code/app/config/workers.toml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  uploads_data:
+  rabbitmq_data:

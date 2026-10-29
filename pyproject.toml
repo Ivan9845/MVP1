@@ -1,0 +1,47 @@
+# Описывает зависимости, сборку пакета и настройки pytest и Ruff.
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "backend-mvp"
+version = "0.5.0"
+description = "Backend MVP: group access control, RabbitMQ workers, streaming CSV imports and SSE"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.34,<1",
+  "SQLAlchemy>=2.0.38,<2.1",
+  "asyncpg>=0.30,<1",
+  "pydantic-settings>=2.8,<3",
+  "python-multipart>=0.0.20,<1",
+  "Faker==40.44.0",
+  "pwdlib[argon2]>=0.3,<1",
+  "PyJWT>=2.10,<3",
+  "faststream[rabbit]==0.6.7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3,<10",
+  "pytest-asyncio>=0.25,<2",
+  "httpx>=0.28,<1",
+  "ruff>=0.11,<1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app", "scripts"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: real RabbitMQ and PostgreSQL; requires TEST_RABBITMQ_URL"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = [".tools", ".test-tmp", "pytest-cache-files-*"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

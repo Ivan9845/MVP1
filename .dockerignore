@@ -1,0 +1,14 @@
+# Исключает секреты, локальные инструменты, кеши и тестовые данные из Docker build context.
+.git
+.venv
+.tools
+.env
+.env.*
+.test-tmp
+pytest-cache-files-*
+.pytest_cache
+.ruff_cache
+__pycache__
+*.py[cod]
+tests
+var/

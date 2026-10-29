@@ -1,0 +1,21 @@
+# Исключает локальные секреты, окружение, кеши и результаты сборки из Git.
+.venv/
+.tools/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.test-tmp/
+pytest-cache-files-*/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+*.db
+*.sqlite*
+.uv-install.ps1
+var/uploads/
