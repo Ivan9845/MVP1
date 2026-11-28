@@ -1,11 +1,19 @@
-# Задаёт схемы создания, выдачи и пагинации тегов.
-from pydantic import BaseModel, ConfigDict
+# Задаёт схемы создания, замены, выдачи и пагинации тегов.
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from app.validate.common import Body, Name
 
+TagName = Annotated[Name, StringConstraints(pattern=r"^[^\x00]+$")]
+
 
 class TagCreate(Body):
-    name: Name
+    name: TagName
+
+
+class TagsReplace(Body):
+    tags: list[TagName]
 
 
 class TagRead(BaseModel):

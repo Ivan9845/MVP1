@@ -32,6 +32,8 @@ RABBITMQ_URL=amqp://mvp:mvp-local-only@127.0.0.1:5672/
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --workers 1 --host 127.0.0.1 --timeout-graceful-shutdown 10
 ```
 
+Для отладки из VS Code запустите PostgreSQL и RabbitMQ командой `docker compose up -d`, затем выберите конфигурацию **FastAPI MVP1** и нажмите **F5**. [Конфигурация запуска](.vscode/launch.json)
+
 Swagger: <http://127.0.0.1:8000/docs>. OpenAPI: <http://127.0.0.1:8000/openapi.json>. `GET /health` возвращает `{"status":"ok"}` — liveness процесса, не readiness БД.
 
 `create_schema` работает с локальными базами `*_dev` и `*_test` при `ENVIRONMENT != production`. Команда создаёт отсутствующие таблицы и добавляет уникальные индексы к существующей dev-схеме. При обнаружении дублей обновление завершается ошибкой. DDL выполняется отдельно от запуска API.
@@ -168,7 +170,7 @@ current_user по sub находит пользователя с актуаль�
 
 Обычный пользователь видит group_id только из своих групп; без групп — пустые списки и total=0. Admin видит все группы. Проверены SELECT, JOIN, mapped aliases, selectinload/joinedload/lazyload, get/identity map, refresh истёкших колонок и ORM-агрегаты. Чужой ID даёт 404. Rule ограничен RulesList и Store; Achievement — Salesman.
 
-Tag — общий справочник для авторизованных пользователей; создание/изменение каталога — admin, назначение существующего тега требует доступа к объекту. /import и ImportSource — только admin. Обычный пользователь не может назначить новый import_source_id продаже, но может сохранить прежнюю ссылку своей продажи при PUT либо сбросить её в null.
+`GET /tags` предоставляет общий справочник авторизованным пользователям. `POST /tags` создаёт тег отдельно по запросу администратора. При назначении тегов к объекту API проверяет доступ к объекту и создаёт недостающие теги в той же транзакции, что и связи. `/import` и `ImportSource` доступны только администраторам. Обычный пользователь при `PUT` продажи может сохранить текущий `import_source_id` или сбросить его в `null`.
 
 Запись проверяет исходную запись из БД под блокировкой, новый group_id и участвующие связанные объекты. Пользователь с A+B может связывать доступные объекты A и B. Недоступный/неизвестный ID отклоняет транзакцию целиком. Для полной замены защищённой коллекции сервис вызывает require_full_collection до мутаций: скрытые старые связи запрещают незаметную частичную замену. before_flush проверяет добавленные и удалённые объекты. Это применяется и к тегам, задачам, Rules и Achievements.
 
@@ -235,9 +237,7 @@ tests/                    # изолированные PostgreSQL-тесты
 | GET, POST | /stores, /stores/selector, /products, /sales, /salesmen |
 | GET, PUT | /stores/{id}, /stores/selector/{id}, /products/{id}, /sales/{id}, /salesmen/{id} |
 | GET, POST | /tags (POST admin) |
-| GET | /{resource}/tags, /{resource}/{id}/tags |
-| PUT | /{resource}/{id}/tags |
-| POST | /{resource}/{id}/tags/{tag_id} |
+| GET, POST, PUT | /{resource}/{id}/tags |
 | GET, POST | /{resource}/tasks |
 | GET | /{resource}/tasks/{id} |
 | GET | /notifications/stream (Bearer SSE) |
@@ -265,7 +265,7 @@ Sales поддерживает включительные dt_from/dt_to; дат�
 
 POST/PUT Store: address/group_id; Selector: name/group_id/stores[]; Product/Salesman: name/group_id/nullable store_selector_id; Sale: dt/group_id/product_id/nullable import_source_id/stores[]. PUT требует скалярные поля, пропуск nullable сбрасывает null, пропуск Sale.stores даёт []; Selector.stores обязателен. Дубли ID сворачиваются, неизвестный/чужой ID — 404, недоступная новая группа — 403, неверное тело — 422, конфликт — 409.
 
-PUT tags принимает {"tags":[1,2]}, PUT sale/stores — {"stores":[1,2]}; [] очищает набор. POST одной связи идемпотентен. GET /resource/tags возвращает только теги видимых объектов; общий справочник — GET /tags.
+`POST /{resource}/{id}/tags` принимает `{"name":"VIP"}` и назначает тег по имени. Повторное назначение сохраняет одну связь. `PUT /{resource}/{id}/tags` принимает `{"tags":["VIP","Срочно"]}` и полностью заменяет набор. `{"tags":[]}` снимает все теги с объекта. Оба запроса создают недостающие теги и возвращают текущий список с `id` и `name`. `PUT /sales/{id}/stores` принимает `{"stores":[1,2]}` с ID магазинов. Пустой список магазинов очищает связи продажи.
 
 Task POST: {"store_id":1,"type":"run"} либо product_id/sale_id/salesman_id. Для Store type default run; Task получает group_id родителя, status=created и UTC-время. Task и связь сохраняются атомарно, затем публикуется сообщение. Поддержан только run; другой type даёт 422 до создания записи. created_by_user_id назначается из авторизации, клиентское поле запрещено. Achievement POST принимает description.
 

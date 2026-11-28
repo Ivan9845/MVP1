@@ -6,6 +6,7 @@ relationships cannot reveal whether they contain inaccessible existing members.
 """
 
 from sqlalchemy import and_, event, false, inspect, select, true
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, with_loader_criteria
 from sqlalchemy.orm.attributes import NO_VALUE, QueryableAttribute
 from sqlalchemy.sql import visitors
@@ -34,6 +35,7 @@ PROTECTED_MODELS = (Store, StoreSelector, Product, Sale, Salesman, RulesList, Ta
 _LINK_READ = object()
 _SCOPED_EXISTS = object()
 _SYSTEM_TOKEN = object()
+_INSERT_TAG_NAMES = object()
 
 
 class ScopedSession(Session):
@@ -233,6 +235,11 @@ def filter_reads(state):
         if not state.is_select:
             raise PermissionDenied("The link check is read-only")
         return
+    if state.execution_options.get("_insert_tag_names") is _INSERT_TAG_NAMES:
+        # Only insert_tag_names constructs this name-only INSERT for an authorised record.
+        if not state.is_insert or state.bind_mapper is None or state.bind_mapper.class_ is not Tag:
+            raise PermissionDenied("This operation only inserts tag names")
+        return
     _check_statement(state)
     if context.is_admin:
         return
@@ -360,6 +367,25 @@ def _check_persistent(session, value):
             statement = statement.with_for_update()
         if session.scalar(statement) is None:
             raise NotFound("Record not found")
+
+
+# Создаёт теги для назначения доступной записи в той же транзакции.
+async def insert_tag_names(session, parent, names: set[str]) -> None:
+    parent_state = inspect(parent)
+    if (
+        type(parent) not in (Store, Product, Sale, Salesman)
+        or not parent_state.persistent
+        or parent_state.session is not session.sync_session
+    ):
+        raise PermissionDenied("Creating tags requires an existing accessible record")
+    await session.run_sync(lambda sync: _check_persistent(sync, parent))
+    statement = (
+        insert(Tag)
+        .values([{"name": name} for name in sorted(names)])
+        .on_conflict_do_nothing(index_elements=[Tag.name])
+        .execution_options(_insert_tag_names=_INSERT_TAG_NAMES)
+    )
+    await session.execute(statement)
 
 
 # Перечитывает права перед записью и отклоняет устаревший контекст пользователя.

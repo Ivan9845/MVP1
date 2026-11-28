@@ -4,18 +4,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.auth.permissions import require_admin
-from app.db.access import scoped_any, session_context
-from app.db.models import Product, Sale, Salesman, Store, Tag, associations
-from app.db.queries import commit, load_ids, require, text_filter
+from app.db.access import insert_tag_names, session_context
+from app.db.errors import NotFound
+from app.db.models import Product, Sale, Salesman, Store, Tag
+from app.db.queries import commit, text_filter
 from app.validate.tags import TagCreate, TagPage, TagRead
-
-_LINKS = {
-    Store: (associations.stores_tags, "store_id", "stores"),
-    Product: (associations.products_tags, "product_id", "products"),
-    Sale: (associations.sales_tags, "sale_id", "sales"),
-    Salesman: (associations.salesmen_tags, "salesman_id", "salesmen"),
-}
-
 
 _MODELS = {"stores": Store, "products": Product, "sales": Sale, "salesmen": Salesman}
 
@@ -58,54 +51,56 @@ async def create_tag(session: AsyncSession, data: TagCreate):
     return item
 
 
-# Возвращает теги, используемые доступными записями выбранного типа.
-async def available_tags(session: AsyncSession, resource: str):
+# Загружает доступную запись с тегами и блокирует её перед изменением связей.
+async def _get_tag_target(session: AsyncSession, resource: str, id: int, *, for_update=False):
     model = _MODELS[resource]
-    _, _, relation = _LINKS[model]
-    return list(
-        (
-            await session.scalars(
-                select(Tag).where(scoped_any(session, getattr(Tag, relation))).order_by(Tag.id)
-            )
-        ).all()
-    )
-
-
-# Возвращает теги доступной пользователю предметной записи.
-async def get_tags(session: AsyncSession, resource: str, id: int):
-    model = _MODELS[resource]
-    await require(session, model, id)
-    item = await session.scalar(
+    statement = (
         select(model)
         .where(model.id == id)
         .options(selectinload(model.tags))
         .execution_options(populate_existing=True)
     )
+    if for_update:
+        statement = statement.with_for_update()
+    item = await session.scalar(statement)
+    if item is None:
+        raise NotFound(f"{model.__name__} not found")
+    return item
+
+
+# Находит теги по именам и создаёт недостающие для текущего назначения.
+async def _resolve_tags(session: AsyncSession, item, names: list[str]) -> list[Tag]:
+    requested = set(names)
+    if not requested:
+        return []
+    tags = list(await session.scalars(select(Tag).where(Tag.name.in_(requested))))
+    missing = requested - {tag.name for tag in tags}
+    if missing:
+        await insert_tag_names(session, item, missing)
+        tags.extend(await session.scalars(select(Tag).where(Tag.name.in_(missing))))
+    return sorted(tags, key=lambda tag: tag.id)
+
+
+# Возвращает теги доступной пользователю предметной записи.
+async def get_tags(session: AsyncSession, resource: str, id: int):
+    item = await _get_tag_target(session, resource, id)
     return sorted(item.tags, key=lambda tag: tag.id)
 
 
 # Полностью заменяет теги доступной записи одной транзакцией.
-async def replace_tags(session: AsyncSession, resource: str, id: int, tag_ids: list[int]):
-    model = _MODELS[resource]
-    await require(session, model, id)
-    tags = await load_ids(session, Tag, tag_ids)
-    item = await session.scalar(
-        select(model).where(model.id == id).options(selectinload(model.tags)).with_for_update()
-    )
+async def replace_tags(session: AsyncSession, resource: str, id: int, names: list[str]):
+    item = await _get_tag_target(session, resource, id, for_update=True)
+    tags = await _resolve_tags(session, item, names)
     item.tags = tags
     await commit(session)
     return tags
 
 
-# Назначает существующий тег доступной записи без дублирования связи.
-async def add_tag(session: AsyncSession, resource: str, id: int, tag_id: int):
-    model = _MODELS[resource]
-    await require(session, model, id)
-    tag = await require(session, Tag, tag_id)
-    item = await session.scalar(
-        select(model).where(model.id == id).options(selectinload(model.tags)).with_for_update()
-    )
-    if all(existing.id != tag_id for existing in item.tags):
+# Назначает тег по имени без дублирования связи.
+async def add_tag(session: AsyncSession, resource: str, id: int, name: str):
+    item = await _get_tag_target(session, resource, id, for_update=True)
+    (tag,) = await _resolve_tags(session, item, [name])
+    if tag not in item.tags:
         item.tags.append(tag)
     await commit(session)
-    return await get_tags(session, resource, id)
+    return sorted(item.tags, key=lambda tag: tag.id)

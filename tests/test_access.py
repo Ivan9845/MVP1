@@ -1,4 +1,5 @@
 # Проверяет матрицу группового доступа и защиту ORM от обходов чтения и записи.
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -22,6 +23,7 @@ from app.db.models import (
     Task,
     User,
 )
+from app.tags import service as tag_service
 
 
 # Создаёт защищённые записи трёх групп и их связи для матрицы доступа.
@@ -261,6 +263,7 @@ async def test_expired_columns_and_stale_writes_do_not_escape_scope(db, auth_use
         update(Store).values(address="bulk"),
         delete(Store),
         insert(Store).values(address="bulk", group_id=1),
+        insert(Tag).values(name="Unattached tag"),
         select(Store).from_statement(text("SELECT * FROM stores")),
     ],
 )
@@ -298,8 +301,8 @@ async def test_no_context_fake_system_flags_direct_connection_and_legacy_bulk_fa
         assert await session.scalar(select(func.count()).select_from(Store)) == 3
 
 
-# Проверяет, что EXISTS-фильтры и теги не раскрывают скрытые связи.
-async def test_exists_filters_and_available_tags_cannot_infer_hidden_links(
+# Проверяет, что EXISTS-фильтры и чтение тегов не раскрывают скрытые связи.
+async def test_exists_filters_and_tag_reads_cannot_infer_hidden_links(
     raw_client, auth_headers, db, auth_users, security_data
 ):
     async with db.system_session() as session:
@@ -322,9 +325,14 @@ async def test_exists_filters_and_available_tags_cannot_infer_hidden_links(
         b.tags = [other_tag]
         await session.commit()
         visible_tag_id = own_tag.id
-    response = await raw_client.get("/products/tags", headers=auth_headers())
+    own = f"/products/{security_data[Product][0]}/tags"
+    other = f"/products/{security_data[Product][1]}/tags"
+    response = await raw_client.get(own, headers=auth_headers())
     assert response.status_code == 200, response.text
-    assert [tag["id"] for tag in response.json()] == [visible_tag_id]
+    assert response.json() == [{"id": visible_tag_id, "name": "Visible tag"}]
+    assert (await raw_client.get(other, headers=auth_headers())).status_code == 404
+    catalog = await raw_client.get("/tags", headers=auth_headers())
+    assert {tag["name"] for tag in catalog.json()["items"]} == {"Visible tag", "Hidden tag"}
     response = await raw_client.get(
         "/stores/tasks",
         params={"filter_store_id[]": security_data[Store][1]},
@@ -339,6 +347,60 @@ async def test_exists_filters_and_available_tags_cannot_infer_hidden_links(
             tag.id
             for tag in await session.scalars(select(Tag).where(scoped_any(session, Tag.products)))
         ] == [visible_tag_id]
+
+
+# Проверяет создание тегов обычным пользователем только при доступе к объекту.
+async def test_tag_assignment_by_name_requires_access_to_the_object(
+    raw_client, auth_headers, security_data
+):
+    headers = auth_headers()
+    own = f"/products/{security_data[Product][0]}/tags"
+    other = f"/products/{security_data[Product][1]}/tags"
+    added = await raw_client.post(own, json={"name": "Added by user"}, headers=headers)
+    assert added.status_code == 200, added.text
+    assert [tag["name"] for tag in added.json()] == ["Added by user"]
+    replaced = await raw_client.put(own, json={"tags": ["Replaced by user"]}, headers=headers)
+    assert replaced.status_code == 200, replaced.text
+    assert [tag["name"] for tag in replaced.json()] == ["Replaced by user"]
+
+    denied_add = await raw_client.post(other, json={"name": "Denied add"}, headers=headers)
+    denied_replace = await raw_client.put(other, json={"tags": ["Denied replace"]}, headers=headers)
+    assert denied_add.status_code == 404 and denied_replace.status_code == 404
+    assert (await raw_client.get(own, headers=headers)).json() == replaced.json()
+    assert (await raw_client.get(other, headers=auth_headers("user_b"))).json() == []
+    catalog = await raw_client.get("/tags", headers=auth_headers("user_empty"))
+    assert {tag["name"] for tag in catalog.json()["items"]} == {"Added by user", "Replaced by user"}
+
+
+# Проверяет одновременное создание тега с одним именем для двух объектов.
+async def test_parallel_tag_assignments_reuse_one_name(
+    raw_client, auth_headers, security_data, monkeypatch
+):
+    barrier = asyncio.Barrier(2)
+    insert_names = tag_service.insert_tag_names
+
+    async def synchronized_insert(session, item, names):
+        await barrier.wait()
+        await insert_names(session, item, names)
+
+    monkeypatch.setattr(tag_service, "insert_tag_names", synchronized_insert)
+    own_store = f"/stores/{security_data[Store][0]}/tags"
+    own_product = f"/products/{security_data[Product][0]}/tags"
+    headers = auth_headers()
+    added, replaced = await asyncio.wait_for(
+        asyncio.gather(
+            raw_client.post(own_store, json={"name": "Parallel tag"}, headers=headers),
+            raw_client.put(own_product, json={"tags": ["Parallel tag"]}, headers=headers),
+        ),
+        timeout=10,
+    )
+    assert added.status_code == 200, added.text
+    assert replaced.status_code == 200, replaced.text
+    (tag,) = added.json()
+    assert tag["name"] == "Parallel tag"
+    assert replaced.json() == [tag]
+    catalog = await raw_client.get("/tags", headers=headers)
+    assert catalog.json()["items"] == [tag]
 
 
 # Проверяет запись, смену группы и атомарный отказ при недоступной связи.
@@ -419,12 +481,16 @@ async def test_writes_group_transfer_and_forbidden_relationships_are_atomic(
 
 # Проверяет права admin для справочников, пользователей и группового членства.
 async def test_catalogs_and_user_membership_require_admin(
-    raw_client, auth_headers, auth_users, security_data
+    raw_client, auth_headers, auth_users, db, security_data
 ):
     assert (await raw_client.get("/tags", headers=auth_headers())).status_code == 200
     assert (
         await raw_client.post("/tags", json={"name": "New"}, headers=auth_headers())
     ).status_code == 403
+    async with db.session(context(auth_users, "user_a")) as session:
+        session.add(Tag(name="Unattached tag"))
+        with pytest.raises(PermissionDenied):
+            await session.flush()
     assert (await raw_client.get("/import", headers=auth_headers())).status_code == 403
     assert (
         await raw_client.post(

@@ -14,7 +14,3 @@ class Body(BaseModel):
 
 class StoresReplace(Body):
     stores: list[Id]
-
-
-class TagsReplace(Body):
-    tags: list[Id]

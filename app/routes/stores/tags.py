@@ -5,16 +5,9 @@ from fastapi import APIRouter, Path
 
 from app.routes import SessionDep
 from app.tags import service
-from app.validate.common import TagsReplace
-from app.validate.tags import TagRead
+from app.validate.tags import TagCreate, TagRead, TagsReplace
 
 router = APIRouter(prefix="/stores", tags=["stores tags"])
-
-
-# Возвращает теги, используемые доступными записями выбранного типа.
-@router.get("/tags", response_model=list[TagRead])
-async def available_tags(session: SessionDep):
-    return await service.available_tags(session, "stores")
 
 
 # Возвращает теги доступной пользователю предметной записи.
@@ -29,9 +22,7 @@ async def replace_tags(id: Annotated[int, Path(gt=0)], data: TagsReplace, sessio
     return await service.replace_tags(session, "stores", id, data.tags)
 
 
-# Назначает существующий тег доступной записи без дублирования связи.
-@router.post("/{id}/tags/{tag_id}", response_model=list[TagRead])
-async def add_tag(
-    id: Annotated[int, Path(gt=0)], tag_id: Annotated[int, Path(gt=0)], session: SessionDep
-):
-    return await service.add_tag(session, "stores", id, tag_id)
+# Назначает доступной записи тег по имени без дублирования связи.
+@router.post("/{id}/tags", response_model=list[TagRead])
+async def add_tag(id: Annotated[int, Path(gt=0)], data: TagCreate, session: SessionDep):
+    return await service.add_tag(session, "stores", id, data.name)

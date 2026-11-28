@@ -178,29 +178,37 @@ async def test_sale_store_links_add_idempotently_and_replace_atomically(client, 
         )
 
 
-# Проверяет повторное использование тегов, их назначение и каталоги по типам ресурсов.
+# Проверяет создание и повторное использование тегов по имени для каждого ресурса.
 @pytest.mark.parametrize(
     "resource,key",
     [("stores", "store"), ("products", "product"), ("sales", "sale"), ("salesmen", "salesman")],
 )
-async def test_all_resource_tags_reuse_add_replace_and_type_catalog(client, domain, resource, key):
+async def test_all_resource_tags_add_and_replace_by_name(client, domain, resource, key):
     entity = domain["stores"][0] if key == "store" else domain[key]
-    a = (await client.post("/tags", json={"name": "Priority"})).json()
-    b = (await client.post("/tags", json={"name": "100% discount"})).json()
     base = f"/{resource}/{entity}/tags"
-    assert (await client.get(f"/{resource}/tags")).json() == []
-    for _ in range(2):
-        response = await client.post(f"{base}/{a['id']}")
-        assert response.status_code == 200, response.text
-        assert response.json() == [a]
-    assert (await client.get(f"/{resource}/tags")).json() == [a]
-    replaced = await client.put(base, json={"tags": [b["id"], b["id"]]})
+    paths = (await client.get("/openapi.json")).json()["paths"]
+    assert f"/{resource}/tags" not in paths
+    assert f"/{resource}/{{id}}/tags/{{tag_id}}" not in paths
+
+    added = await client.post(base, json={"name": "Priority"})
+    assert added.status_code == 200, added.text
+    (priority,) = added.json()
+    assert isinstance(priority["id"], int) and priority["name"] == "Priority"
+    repeated = await client.post(base, json={"name": " Priority "})
+    assert repeated.json() == [priority]
+
+    replaced = await client.put(base, json={"tags": ["100% discount", "100% discount"]})
     assert replaced.status_code == 200, replaced.text
-    assert replaced.json() == [b]
-    assert (await client.put(base, json={"tags": [999999]})).status_code == 404
-    assert (await client.get(base)).json() == [b]
+    (discount,) = replaced.json()
+    assert isinstance(discount["id"], int) and discount["name"] == "100% discount"
+    assert (await client.put(base, json={"tags": [discount["name"]]})).json() == [discount]
+    for invalid_name in (discount["id"], "Invalid\x00name"):
+        assert (await client.post(base, json={"name": invalid_name})).status_code == 422
+        invalid = await client.put(base, json={"tags": ["Must not create", invalid_name]})
+        assert invalid.status_code == 422
+    assert (await client.get(base)).json() == [discount]
     search = await client.get("/tags", params={"filter_name[]": "%"})
-    assert search.json()["items"] == [b]
+    assert search.json()["items"] == [discount]
     assert (await client.put(base, json={"tags": []})).json() == []
     assert (await client.get("/tags")).json()["total"] == 2
 
