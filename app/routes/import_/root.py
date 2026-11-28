@@ -1,4 +1,4 @@
-# Принимает CSV через HTTP и предоставляет просмотр источников и повторную отправку.
+# Принимает CSV через HTTP и предоставляет просмотр источников.
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Path, Query, Request, UploadFile
@@ -57,11 +57,3 @@ async def list_sources(
 @router.get("/{id}", response_model=ImportSourceRead)
 async def get_source(id: Annotated[int, Path(gt=0)], session: SessionDep):
     return await import_sources.get_source(session, id)
-
-
-# Повторно отправляет импорт существующего источника без создания новой задачи.
-@router.post("/{id}/retry", response_model=ImportAccepted)
-async def retry_source(
-    id: Annotated[int, Path(gt=0)], session: SessionDep, dispatcher: TaskDispatcherDep
-):
-    return await import_sources.retry_source(session, id, dispatcher)

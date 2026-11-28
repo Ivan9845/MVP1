@@ -6,7 +6,7 @@ from sqlalchemy.engine import make_url
 
 from app.core.config import Settings
 from app.core.db import Database
-from app.db.models import Base, ImportSource, Task, User
+from app.db.models import Base, ImportSource, Product, Task, User
 
 
 # Запрещает dev-команду для удалённой, production или неподходящей по имени БД.
@@ -97,6 +97,25 @@ async def create_schema(settings: Settings) -> None:
                 )
             index = next(index for index in User.__table__.indexes if index.name == "uq_users_name")
             await connection.run_sync(lambda sync: index.create(sync, checkfirst=True))
+            for column, index_name in (
+                (Product.name, "uq_products_name"),
+                (ImportSource.filename, "uq_import_sources_filename"),
+            ):
+                duplicate = await connection.scalar(
+                    select(column).group_by(column).having(func.count() > 1).limit(1)
+                )
+                if duplicate is not None:
+                    raise ValueError(
+                        f"Duplicate {column.class_.__tablename__}.{column.key} values "
+                        "require manual reconciliation before enabling uniqueness"
+                    )
+                index = next(
+                    index for index in column.class_.__table__.indexes if index.name == index_name
+                )
+                await connection.run_sync(lambda sync: index.create(sync, checkfirst=True))
+            await connection.execute(
+                text("DROP INDEX IF EXISTS ix_products_name, ix_import_sources_filename")
+            )
     finally:
         await database.dispose()
 

@@ -34,7 +34,7 @@ async def handle_result(database, hub, message: TaskResult) -> bool:
                 return False
             if source.imported_at is not None and message.status == "failed":
                 # A commit acknowledgement may be lost during a DB outage. The
-                # persisted marker wins over an exhausted technical retry budget.
+                # persisted marker wins over a technical failure.
                 message = TaskResult(
                     task_id=task.id,
                     status="successful",

@@ -77,13 +77,11 @@ POST /{resource}/tasks → Task(created) + M:N → commit → tasks.echo
 
 В контейнерах broker hostname переопределён на rabbitmq. EchoWorker не подключается к PostgreSQL и не вызывает HTTP routes. Он проверяет Pydantic-сообщение task_id/type/entity_type/entity_id, ждёт случайную задержку и публикует successful либо failed. Для воспроизводимого исхода задайте в `[echo]` файла `workers.toml` значения `echo_min_delay = 0`, `echo_max_delay = 0` и `echo_fail_rate = 0` (успех) либо `1` (ошибка). Максимальная задержка должна быть не меньше минимальной. Переменные `ECHO_MIN_DELAY`/`ECHO_MAX_DELAY`/`ECHO_FAIL_RATE` также поддерживаются как переопределения. Synthetic failure — обычный результат failed, а не причина повторять задание.
 
-Три durable-очереди: tasks.echo, tasks.import и tasks.results, default exchange. Сообщения persistent; включены publisher confirms, mandatory и ошибки возврата unroutable messages. Prefetch ограничен настройкой. Worker ACK задания выполняет после подтверждённой публикации результата. API ACK результата выполняет после commit PostgreSQL. Ошибка БД/обработки вызывает NACK с requeue после RABBITMQ_RETRY_DELAY: частота повторов и число незавершённых обработчиков ограничены. Некорректный JSON/Pydantic payload отвергается без requeue и без логирования содержимого. Результат неизвестной Task логируется по ID и подтверждается без изменения БД.
+Очереди `tasks.echo`, `tasks.import` и `tasks.results` используют default exchange и сохраняются при перезапуске RabbitMQ. Сообщения persistent. Включены publisher confirms, mandatory и обработка возврата недоставляемых сообщений. Worker подтверждает задание после публикации результата, а API подтверждает результат после commit PostgreSQL. При ошибке сохранения результата API выполняет NACK с requeue после `RABBITMQ_RETRY_DELAY`. Некорректный JSON или payload отклоняется без requeue. Результат неизвестной задачи логируется по ID и подтверждается без изменения БД.
 
 Схема для внешнего Alembic: [sql/stage4_tasks_upgrade.sql](sql/stage4_tasks_upgrade.sql). Добавлены nullable created_by_user_id → users.id (ON DELETE SET NULL), dt_published и publish_error. Association tables и три статуса не менялись. Старым/системным задачам инициатор не назначается задним числом, SSE для них не отправляется. Dev-only create_schema добавляет поля и индекс идемпотентно. Production-миграции здесь не выполняются. Перед ALTER TABLE остановите API и затем перезапустите: старые asyncpg prepared statements могут стать недействительными.
 
-POST проверяет доступ к сущности, создаёт Task и M:N, делает commit. Транзакция и соединение БД освобождаются **до ожидания RabbitMQ**. Инициатор берётся из текущей авторизации, клиентское поле запрещено. Только run имеет worker; другие типы дают 422 до вставки. После confirm сохраняется dt_published. При сбое задача остаётся created с безопасной диагностикой publish_error; ответ 503 содержит task_id и retry_url. URL/credentials исключений не сохраняются. Если недоступна сама запись диагностики, ответ всё равно содержит существующий ID; состояние проверяют через GET.
-
-Повтор: `POST /stores/tasks/{id}/retry`, аналогично products/sales/salesmen. Разрешён инициатору либо admin при сохранённом групповом доступе к Task и сущности. Завершённая или подтверждённо опубликованная Task даёт 409. Новая запись не создаётся. Параллельные retry одного ID сериализуются в одном API-процессе. Потерянное подтверждение/авария всё равно может привести к повторной доставке.
+POST проверяет доступ к сущности, создаёт Task и M:N и фиксирует транзакцию **до ожидания RabbitMQ**. Инициатор берётся из текущей авторизации. Тип `run` поддерживает EchoWorker, остальные типы дают `422` до вставки. После подтверждения отправки сохраняется `dt_published`. При сбое API возвращает `503` с `task_id` и сохраняет безопасную диагностику в `publish_error`, если БД доступна. Состояние задачи можно проверить через GET. Чтобы запустить операцию ещё раз, клиент отправляет новый `POST /{resource}/tasks` и получает новый ID.
 
 Result handler блокирует Task FOR UPDATE. Только created переходит в successful/failed; первый сохранённый результат выигрывает. В той же транзакции сохраняются result (JSONB NULL), error (TEXT NULL) и dt_lastupdate. Успех хранит result и error=null, ошибка — result=null и текст error. Повторный/конкурентный результат не меняет ни статус, ни payload, ни время и не создаёт второе SSE. GET /{resource}/tasks/{id} и списки задач возвращают result/error независимо от подключения и доставки SSE. publish_error — отдельная диагностика отправки, а не ошибка выполнения EchoWorker.
 
@@ -118,10 +116,10 @@ data: {"task_id":123,"status":"successful"}
 
 ### Ограничения доставки
 
-- PostgreSQL commit и RabbitMQ publish не являются атомарной транзакцией. Авария между ними оставляет created без подтверждения; проверяйте dt_published/publish_error и выполняйте явный retry. Автоматического outbox/reconciler нет.
+- PostgreSQL commit и RabbitMQ publish фиксируются отдельно. Авария между ними может оставить задачу в `created` без подтверждения. Клиент проверяет состояние по `dt_published` и `publish_error` и при необходимости создаёт новую задачу.
 - После фактической доставки может потеряться confirm. EchoWorker может исполнить задание повторно, первый финальный результат принимается один раз. Будущим workers с реальными побочными эффектами нужна собственная идемпотентность.
 - Авария между commit результата и SSE может потерять событие. Повтор результата его не воспроизводит; PostgreSQL — источник истины. SSE не имеет durable replay/Last-Event-ID, старые события после подключения не отправляются. Медленный/отключённый клиент сверяет состояние обычным GET.
-- In-memory hub и retry locks работают в одном API-процессе. Несколько процессов распределят results между собой и нарушат персональную доставку без общего транспорта; такой запуск не поддержан.
+- In-memory hub работает в одном API-процессе. При нескольких процессах RabbitMQ распределит результаты между ними, поэтому для персональной доставки SSE потребуется межпроцессный транспорт.
 - При долгой ошибке БД сообщения повторяются с задержкой без лимита попыток/DLQ на этом этапе. В Task сохраняется первый финальный result/error; отдельной истории повторных сообщений нет. /health — liveness, не readiness зависимостей; недоступный RabbitMQ при старте вызывает ошибку startup.
 
 Технические ссылки: [FastStream ACK](https://faststream.ag2.ai/latest/rabbit/ack/), [RabbitMQ confirms](https://www.rabbitmq.com/docs/confirms).
@@ -240,7 +238,6 @@ tests/                    # изолированные PostgreSQL-тесты
 | POST | /{resource}/{id}/tags/{tag_id} |
 | GET, POST | /{resource}/tasks |
 | GET | /{resource}/tasks/{id} |
-| POST | /{resource}/tasks/{id}/retry |
 | GET | /notifications/stream (Bearer SSE) |
 | GET, POST, PUT | /stores/{id}/rules |
 | GET, PUT | /sales/{id}/stores |
@@ -248,7 +245,6 @@ tests/                    # изолированные PostgreSQL-тесты
 | GET, POST | /salesmen/{id}/achievements |
 | GET, POST | /import (admin) |
 | GET | /import/{id} (source + Task, admin) |
-| POST | /import/{id}/retry (admin) |
 
 resource — stores/products/sales/salesmen. Контракты полностью доступны в Swagger.
 
@@ -312,7 +308,6 @@ POST /import → UUID.csv + ImportSource + Task(import_products, created)
 upload_dir = "var/uploads"
 import_batch_size = 1000
 import_max_file_size_mb = 200
-import_max_retries = 3
 ```
 
 API имеет собственные `upload_dir` и `import_max_file_size_mb` в `main.toml`. Согласуйте каталог и лимит с `[import]`, чтобы API и worker обрабатывали одни и те же файлы; по умолчанию лимиты равны 200 MiB. Размер считается в MiB (1024×1024 байт); прежние MAX_UPLOAD_BYTES/MAX_UPLOAD_FILES заменены новым контрактом. Batch size: 1..5000. Общие RabbitMQ/SSE/JWT настройки описаны выше. DATABASE_SCHEMA — необязательное доверенное окружение для уже созданной PostgreSQL-схемы; по умолчанию используется public. В интеграционных тестах оно связывает отдельный процесс worker с уникальной test_<uuid> схемой. HTTP не может выбирать схему или системный контекст.
@@ -344,7 +339,7 @@ curl.exe -N -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8000/notificatio
 curl.exe -H "Authorization: Bearer <TOKEN>" -F "type=products" -F "group_id=1" -F "file=@examples/products.csv" http://127.0.0.1:8000/import
 ```
 
-Ответ: `{"task_id":123,"import_source_id":45,"status":"created"}`. API копирует байты порциями по 64 KiB, не разбирает CSV и не ждёт импорта. Создание ImportSource+Task атомарно в PostgreSQL; публикация происходит после commit, без открытой DB-транзакции. При сбое публикации ответ 503 содержит task_id/import_source_id/retry_url, исходник и файл сохраняются. `POST /import/45/retry` отправляет ту же Task; подтверждённо отправленная или завершённая Task даёт 409.
+Пример ответа — `{"task_id":123,"import_source_id":45,"status":"created"}`. API копирует байты порциями по 64 KiB и фиксирует `ImportSource` и `Task` одной транзакцией до отправки в RabbitMQ. Worker разбирает CSV отдельно. При сбое публикации API возвращает `503` с `task_id` и `import_source_id`. Исходник и файл сохраняются. Для нового запуска клиент снова отправляет `POST /import` с файлом.
 
 Проверка без SSE:
 
@@ -361,15 +356,17 @@ ImportWorker читает CSV в своём процессе, формирует
 
 ImportSource блокируется FOR UPDATE на всё время транзакции. Конкурентная обработка одного источника ждёт эту блокировку. После успешного commit повторная доставка читает imported_at/row_count и снова публикует успешный результат, без чтения файла и без повторных Products. Worker ACK исходного сообщения выполняется только после confirm результата. Повторный результат существующий subscriber обрабатывает идемпотентно, без повторного SSE.
 
-Временные ошибки импорта/БД повторяются с задержкой через persistent header x-import-attempt: максимум начальная попытка + IMPORT_MAX_RETRIES. Задержка растёт от RABBITMQ_RETRY_DELAY, максимум 30 секунд. После исчерпания отправляется безопасный failed result без текста внутреннего исключения. Если подтверждение DB commit потерялось, subscriber под блокировкой проверяет imported_at: уже зафиксированный импорт завершается successful по сохранённому маркеру. Ошибки CSV являются обычным failed результатом и не повторяются. Неизвестный тип сообщения или несоответствие source/task отклоняются без requeue.
+При ошибке CSV или технической ошибке импорта worker публикует `failed`. Текст внутреннего исключения в результат не попадает. При потере подтверждения commit обработчик результата проверяет `imported_at` под блокировкой и завершает уже зафиксированный импорт как `successful`. Неизвестный тип сообщения или несоответствие источника и задачи отклоняются без requeue.
 
-Если недоступна публикация retry/результата, исходное сообщение не подтверждается: оно возвращается с задержкой до восстановления RabbitMQ. Это транспортное ожидание сохраняет результат, не превращая его в бесконечный быстрый цикл повторного импорта. ImportWorker prefetch=1; общий API result-subscriber и EchoWorker сохраняют свои настройки. Обработка Task и NotificationHub остаются общими.
+При сбое публикации результата worker возвращает исходное сообщение в очередь с задержкой. Повторную доставку выполняет RabbitMQ. У ImportWorker `prefetch=1`.
 
 Одна большая транзакция увеличивает время блокировок и объём WAL, при ошибке требует полного отката. Staging/chunk commits не реализованы. PostgreSQL commit и RabbitMQ publish по-прежнему не атомарны; outbox отсутствует. Падение API после записи файла может оставить orphan-файл; автоматической очистки/сканирования нет. Успешные и неуспешные исходники сохраняются, не редактируйте их на месте: исправленный CSV загружается новой задачей. Один API-процесс и ограничения EventSource/SSE из предыдущего раздела сохраняются.
 
 ### Схема и изменения кода
 
 [sql/stage5_imports_upgrade.sql](sql/stage5_imports_upgrade.sql) — handoff для отдельного Alembic: type, nullable task_id FK с уникальным индексом, imported_at, row_count NOT NULL DEFAULT 0 и CHECK row_count>=0. Нового Alembic-проекта нет, production здесь не мигрируется. Старые metadata-only источники сохраняются с type/task_id/imported_at=null, row_count=0; автоматических заданий по ним нет. Dev create_schema обновляет схему идемпотентно. Полный DDL для пустой БД — sql/schema.sql.
+
+`products.name` и `import_sources.filename` уникальны во всей таблице. `filename` хранит имя, сгенерированное сервером для файла. Конфликт имени товара в CRUD даёт `409`. Если CSV содержит имя, уже встречающееся в файле или БД, импорт завершается с `failed` и откатывается целиком. Dev-команда `create_schema` добавляет индексы при обновлении. Для внешнего Alembic подготовлен SQL, который проверяет существующие дубли до изменения индексов. [Миграция уникальности](sql/product_and_import_source_uniqueness.sql)
 
 Новые файлы: import_worker.py, imports/csv_reader.py, imports/products.py, sql/stage5_imports_upgrade.sql, examples/products.csv, tests/test_imports.py, tests/test_import_integration.py. Обновлены import routes/logic/DTO/model, task publisher/dispatcher/result messages/subscriber policy, config/db/main, create_schema, Docker Compose, .env.example и прежние upload-тесты. Направления зависимостей сохранены; общего importer framework нет. Для будущего Sale добавляется отдельная функция imports/sales.py и явный dispatch с новым контрактом.
 
@@ -380,7 +377,7 @@ ImportSource блокируется FOR UPDATE на всё время транз
 .\.venv\Scripts\python.exe -m pytest tests/test_import_integration.py
 ```
 
-Первый набор использует отдельную PostgreSQL и проверяет 2505 строк, число bulk batches/commit, BOM/кавычки/пустые строки, FK/валидацию, полный rollback, конкуренцию и retry после commit. Интеграционный набор использует настоящие RabbitMQ/PostgreSQL, отдельный python -m app.import_worker и HTTP SSE: 1207 Products при успехе, 0 при ошибке после первой порции, чтение сохранённого Task.result/error, повторную доставку без дублей и персональное уведомление. Test vhost — только отдельный *_test, настройки ниже.
+Первый набор проверяет 2505 строк, размер порций и число commit, BOM, кавычки, пустые строки, внешние ключи, откат при ошибках и дублях и повторную доставку после commit. Интеграционный набор проверяет работу ImportWorker с RabbitMQ и PostgreSQL, чтение результата через API и уведомление через SSE в отдельном тестовом vhost.
 
 ## Dev seed
 
@@ -435,5 +432,5 @@ $env:TEST_RABBITMQ_URL = 'amqp://mvp:mvp-local-only@127.0.0.1:5672/mvp_test'
 .\.venv\Scripts\python.exe -m pytest -m "not integration"
 ```
 
-Повторный add_vhost не нужен. Test vhost должен быть выделенным: тесты очищают только его tasks.echo/tasks.import/tasks.results и требуют отсутствия других consumers. Dev vhost / не очищается. Интеграции запускают отдельный python -m app.echo_worker с контролируемым исходом, реальный Uvicorn и HTTP SSE, API subscriber в том же loop и PostgreSQL в уникальной схеме. Проверяются persistent-сообщения, успешный/ошибочный исход, повторная доставка после внедрённой ошибки БД, дубли/неизвестные Task, malformed JSON, отключённый настоящий broker, персональная доставка двум подключениям и отсутствие её у другого пользователя. Unit-тесты дополнительно проверяют commit до publish, диагностику/параллельный retry, медленного клиента и shutdown hub.
+Повторный add_vhost не нужен. Test vhost должен быть выделенным: тесты очищают только его tasks.echo/tasks.import/tasks.results и требуют отсутствия других consumers. Dev vhost / не очищается. Интеграции запускают отдельный python -m app.echo_worker с контролируемым исходом, реальный Uvicorn и HTTP SSE, API subscriber в том же loop и PostgreSQL в уникальной схеме. Проверяются persistent-сообщения, успешный/ошибочный исход, повторная доставка после внедрённой ошибки БД, дубли/неизвестные Task, malformed JSON, отключённый настоящий broker, персональная доставка двум подключениям и отсутствие её у другого пользователя. Unit-тесты также проверяют commit до publish, ответ при сбое отправки, создание новой задачи при повторном запуске, медленного клиента и shutdown hub.
 

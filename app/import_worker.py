@@ -13,13 +13,13 @@ from app.core.config import ImportWorkerSettings
 from app.core.db import Database
 from app.imports.csv_reader import CsvImportError
 from app.imports.products import InvalidImportMessage, import_products
-from app.publishers.tasks import publish_import, publish_result
+from app.publishers.tasks import publish_result
 from app.validate.task_messages import ImportTaskMessage, TaskResult
 
 logger = logging.getLogger(__name__)
 
 
-# Выполняет импорт, управляет ограниченными повторами и подтверждением сообщения.
+# Выполняет импорт и подтверждает сообщение после публикации результата.
 async def consume_import(body, message, broker, database, settings):
     try:
         task = (
@@ -29,11 +29,6 @@ async def consume_import(body, message, broker, database, settings):
         )
     except ValidationError:
         logger.warning("invalid_import_message")
-        await message.reject(requeue=False)
-        return
-    attempt = message.headers.get("x-import-attempt", 0)
-    if type(attempt) is not int or not 0 <= attempt <= settings.import_max_retries:
-        logger.warning("invalid_import_attempt task_id=%s", task.task_id)
         await message.reject(requeue=False)
         return
     try:
@@ -50,26 +45,12 @@ async def consume_import(body, message, broker, database, settings):
         outcome = TaskResult(task_id=task.task_id, status="failed", error=str(exc))
     except Exception as exc:
         logger.warning(
-            "import_technical_error task_id=%s attempt=%s error_type=%s",
+            "import_technical_error task_id=%s error_type=%s",
             task.task_id,
-            attempt,
             type(exc).__name__,
         )
-        if attempt < settings.import_max_retries:
-            await asyncio.sleep(min(30, settings.rabbitmq_retry_delay * 2**attempt))
-            try:
-                await publish_import(
-                    broker, task, timeout=settings.rabbitmq_publish_timeout, attempt=attempt + 1
-                )
-            except Exception:
-                await message.nack(requeue=True)
-            else:
-                await message.ack()
-            return
         outcome = TaskResult(
-            task_id=task.task_id,
-            status="failed",
-            error="Import could not complete after technical retries",
+            task_id=task.task_id, status="failed", error="Import could not complete"
         )
     try:
         await publish_result(broker, outcome, timeout=settings.rabbitmq_publish_timeout)

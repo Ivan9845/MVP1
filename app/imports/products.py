@@ -2,7 +2,9 @@
 import asyncio
 from datetime import UTC, datetime
 
+from asyncpg.exceptions import UniqueViolationError
 from sqlalchemy import insert, select
+from sqlalchemy.exc import IntegrityError
 
 from app.db.models import Group, ImportSource, Product, StoreSelector, Task
 from app.imports.csv_reader import CsvImportError, product_batches
@@ -93,10 +95,20 @@ async def import_products(database, message, settings) -> TaskResult:
         try:
             while (batch := await _next_batch(batches)) is not None:
                 await _validate_foreign_keys(session, batch)
-                await session.execute(
-                    insert(Product).execution_options(render_nulls=True),
-                    [row.values for row in batch],
-                )
+                try:
+                    await session.execute(
+                        insert(Product).execution_options(render_nulls=True),
+                        [row.values for row in batch],
+                    )
+                except IntegrityError as exc:
+                    cause = exc.orig.__cause__
+                    if isinstance(cause, UniqueViolationError) and (
+                        cause.constraint_name == "uq_products_name"
+                    ):
+                        raise CsvImportError(
+                            f"CSV batch starting at row {batch[0].number}: duplicate product name"
+                        ) from exc
+                    raise
                 count += len(batch)
         finally:
             batches.close()

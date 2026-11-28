@@ -95,6 +95,20 @@ async def test_named_entities_create_get_update_and_filters(client, seeded, reso
     assert (await client.get(f"/{resource}/{item['id']}")).json() == response.json()
 
 
+# Проверяет глобальную уникальность имени товара при создании и обновлении.
+async def test_product_name_conflict_across_groups(client, seeded):
+    first = {"name": "Coffee", "group_id": seeded["group_a"]}
+    second = {"name": "Tea", "group_id": seeded["group_b"]}
+    assert (await client.post("/products", json=first)).status_code == 201
+    response = await client.post("/products", json=second)
+    assert response.status_code == 201
+    duplicate = {**second, "name": first["name"]}
+    assert (await client.post("/products", json=duplicate)).status_code == 409
+    url = f"/products/{response.json()['id']}"
+    assert (await client.put(url, json=duplicate)).status_code == 409
+    assert (await client.get(url)).json() == response.json()
+
+
 # Проверяет CRUD продаж, внешние ключи, фильтры и диапазон дат.
 async def test_sales_crud_fk_filters_and_date_range(client, domain):
     data = {

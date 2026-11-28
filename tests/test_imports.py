@@ -39,11 +39,9 @@ async def upload(client, seeded, body):
     return ImportTaskMessage(task_id=data["task_id"], import_source_id=data["import_source_id"])
 
 
-# Создаёт тестовое RMQ-сообщение с наблюдаемыми ACK/NACK и номером попытки.
-def delivery(attempt=0):
-    msg = AsyncMock()
-    msg.headers = {"x-import-attempt": attempt}
-    return msg
+# Создаёт тестовое RMQ-сообщение с наблюдаемыми ACK/NACK.
+def delivery():
+    return AsyncMock()
 
 
 # Считает Products в отдельной тестовой схеме PostgreSQL.
@@ -221,50 +219,78 @@ async def test_result_publish_failure_after_commit_replays_without_duplicate_pro
     ] == "successful"
 
 
-# Проверяет сохранность файла и источника при сбое первой публикации и ручном retry.
-async def test_failed_initial_publish_keeps_source_and_file_for_manual_retry(
-    client, seeded, db, app
-):
+# Проверяет сохранность источника и файла при сбое публикации и новую задачу при перезагрузке CSV.
+async def test_failed_initial_publish_keeps_source_and_file(client, seeded, db, app):
+    body = f"name,group_id\nCoffee,{seeded['group_a']}\n".encode()
     app.state.broker.failure = True
     response = await client.post(
         "/import",
         data={"type": "products", "group_id": seeded["group_a"]},
-        files={"file": ("products.csv", b"name,group_id\nCoffee,1\n", "text/csv")},
+        files={"file": ("products.csv", body, "text/csv")},
     )
     assert response.status_code == 503, response.text
+    assert "retry_url" not in response.json()
     source_id = response.json()["import_source_id"]
     source = (await client.get(f"/import/{source_id}")).json()
+    assert source["task"]["id"] == response.json()["task_id"]
     assert source["task"]["publish_error"] and source["task"]["dt_published"] is None
-    assert (app.state.settings.upload_dir / source["filename"]).exists()
+    assert (app.state.settings.upload_dir / source["filename"]).read_bytes() == body
     app.state.broker.failure = False
-    retried = await client.post(response.json()["retry_url"])
-    assert retried.status_code == 200 and retried.json()["task_id"] == response.json()["task_id"]
+    new_import = await upload(client, seeded, body)
+    assert new_import.task_id != response.json()["task_id"]
+    assert new_import.import_source_id != source_id
     async with db.system_session() as session:
-        assert await session.scalar(select(func.count()).select_from(Task)) == 1
-        assert await session.scalar(select(func.count()).select_from(ImportSource)) == 1
+        assert await session.scalar(select(func.count()).select_from(Task)) == 2
+        assert await session.scalar(select(func.count()).select_from(ImportSource)) == 2
 
 
-# Проверяет предел технических повторов и отсутствие секретов в диагностике.
-async def test_technical_retries_are_bounded_and_sanitized(
+# Проверяет публикацию failed без повтора работы и без секретов в диагностике.
+async def test_technical_failure_is_final_and_sanitized(
     client, seeded, db, app, monkeypatch, caplog, import_settings
 ):
     msg = await upload(client, seeded, b"name,group_id\nCoffee,1\n")
-    settings = import_settings
-    settings.rabbitmq_retry_delay = 0.1
-    settings.import_max_retries = 1
-    monkeypatch.setattr(
-        "app.import_worker.import_products",
-        AsyncMock(side_effect=OperationalError("secret SQL", {}, Exception("secret-database-url"))),
-    )
-    for attempt in (0, 1):
-        wire = delivery(attempt)
-        await consume_import(msg.model_dump(), wire, app.state.broker, db, settings)
-        wire.ack.assert_awaited_once()
-    body, queue, kwargs = app.state.broker.messages[-2]
-    assert queue.name == "tasks.import" and kwargs["headers"]["x-import-attempt"] == 1
+    failure = AsyncMock(side_effect=OperationalError("secret SQL", {}, Exception("secret URL")))
+    monkeypatch.setattr("app.import_worker.import_products", failure)
+    wire = delivery()
+    await consume_import(msg.model_dump(), wire, app.state.broker, db, import_settings)
+
+    failure.assert_awaited_once()
+    wire.ack.assert_awaited_once()
+    wire.nack.assert_not_awaited()
+    assert [queue.name for _, queue, _ in app.state.broker.messages] == [
+        "tasks.import",
+        "tasks.results",
+    ]
     outcome = TaskResult.model_validate(app.state.broker.messages[-1][0])
-    assert outcome.status == "failed" and "technical retries" in outcome.error
-    assert "secret-database-url" not in caplog.text and "secret SQL" not in outcome.error
+    assert outcome.status == "failed" and outcome.error == "Import could not complete"
+    assert "secret URL" not in caplog.text and "secret SQL" not in outcome.error
+
+
+# Проверяет глобальный конфликт имён и rollback ранее вставленных порций файла.
+@pytest.mark.parametrize("existing_product", [False, True])
+async def test_duplicate_product_name_rolls_back_import(
+    client, seeded, db, app, import_settings, existing_product
+):
+    group_a, group_b = seeded["group_a"], seeded["group_b"]
+    if existing_product:
+        previous = await upload(client, seeded, f"name,group_id\nCoffee,{group_a}\n".encode())
+        await import_products(db, previous, import_settings)
+    first_name = "Tea" if existing_product else "Coffee"
+    body = f"name,group_id\n{first_name},{group_a}\nCoffee,{group_b}\n"
+    msg = await upload(client, seeded, body.encode())
+    import_settings.import_batch_size = 1
+    wire = delivery()
+    await consume_import(msg.model_dump(), wire, app.state.broker, db, import_settings)
+
+    wire.ack.assert_awaited_once()
+    outcome = TaskResult.model_validate(app.state.broker.messages[-1][0])
+    assert outcome.status == "failed" and "duplicate product name" in outcome.error
+    async with db.system_session() as session:
+        source = await session.get(ImportSource, msg.import_source_id)
+        assert source.imported_at is None and source.row_count == 0
+        assert list(await session.scalars(select(Product.name))) == (
+            ["Coffee"] if existing_product else []
+        )
 
 
 # Проверяет приоритет подтверждённого импорта при неоднозначном техническом сбое.
@@ -279,7 +305,7 @@ async def test_persisted_marker_wins_over_ambiguous_technical_failure(
         TaskResult(
             task_id=msg.task_id,
             status="failed",
-            error="Import could not complete after technical retries",
+            error="Import could not complete",
         ),
     )
     source = (await client.get(f"/import/{msg.import_source_id}")).json()

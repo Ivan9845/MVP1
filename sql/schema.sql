@@ -109,7 +109,7 @@ CREATE TABLE import_sources (
 
 CREATE INDEX ix_import_sources_dt ON import_sources (dt);
 
-CREATE INDEX ix_import_sources_filename ON import_sources (filename);
+CREATE UNIQUE INDEX uq_import_sources_filename ON import_sources (filename);
 
 CREATE UNIQUE INDEX uq_import_sources_task_id ON import_sources (task_id);
 
@@ -125,7 +125,7 @@ CREATE TABLE products (
 
 CREATE INDEX ix_products_group_id ON products (group_id);
 
-CREATE INDEX ix_products_name ON products (name);
+CREATE UNIQUE INDEX uq_products_name ON products (name);
 
 CREATE INDEX ix_products_store_selector_id ON products (store_selector_id);
 

@@ -106,7 +106,6 @@ class ImportWorkerSettings(DatabaseSettings):
 
     import_batch_size: int = Field(ge=1, le=5000)
     import_max_file_size_mb: float = Field(gt=0, le=1024)
-    import_max_retries: int = Field(ge=0, le=10)
 
 
 # Совместимое имя для прежних импортов; оно всегда означает настройки API.

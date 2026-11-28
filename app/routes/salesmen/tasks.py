@@ -1,4 +1,4 @@
-# Предоставляет HTTP-операции создания, чтения и повторной отправки задач для продавцов.
+# Предоставляет HTTP-операции создания и чтения задач для продавцов.
 from typing import Annotated
 
 from fastapi import APIRouter, Path, Query
@@ -55,11 +55,3 @@ async def create_task(data: SalesmanTaskCreate, session: SessionDep, dispatcher:
 @router.get("/{id}", response_model=TaskRead)
 async def get_task(id: Annotated[int, Path(gt=0)], session: SessionDep):
     return await service.get_task(session, "salesmen", id)
-
-
-# Повторно отправляет существующую задачу, если её состояние и права это разрешают.
-@router.post("/{id}/retry", response_model=TaskRead)
-async def retry_task(
-    id: Annotated[int, Path(gt=0)], session: SessionDep, dispatcher: TaskDispatcherDep
-):
-    return await service.retry_task(session, "salesmen", id, dispatcher)

@@ -7,7 +7,6 @@ from app.db.errors import NotFound
 from app.db.models import Product, Sale, Salesman, Store, Task
 from app.db.queries import text_filter
 from app.tasks.create import create_task as create_task
-from app.tasks.create import retry_task as retry_task
 from app.validate.tasks import TaskPage, TaskRead
 
 _MODELS = {"stores": Store, "products": Product, "sales": Sale, "salesmen": Salesman}

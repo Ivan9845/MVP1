@@ -268,9 +268,7 @@ async def test_full_cycle_real_rabbit_worker_postgres_and_personal_http_sse(
 
 
 # Проверяет ответ 503 с сохранённой Task при отключении настоящего брокера.
-async def test_real_disconnected_broker_returns_saved_id_and_retry_url(
-    real_api, auth_users, auth_headers
-):
+async def test_real_disconnected_broker_returns_saved_id(real_api, auth_users, auth_headers):
     app, client = real_api
     headers = auth_headers("operator.personal")
     store = (
@@ -283,6 +281,7 @@ async def test_real_disconnected_broker_returns_saved_id_and_retry_url(
     await app.state.broker.stop()
     response = await client.post("/stores/tasks", json={"store_id": store["id"]}, headers=headers)
     assert response.status_code == 503, response.text
+    assert "retry_url" not in response.json()
     stored = (
         await client.get(f"/stores/tasks/{response.json()['task_id']}", headers=headers)
     ).json()

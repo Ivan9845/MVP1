@@ -1,4 +1,4 @@
-# Сохраняет загрузку CSV, создаёт источник и задачу, предоставляет просмотр и retry.
+# Сохраняет загрузку CSV, создаёт источник и задачу, предоставляет просмотр источников.
 import asyncio
 from pathlib import Path
 from uuid import uuid4
@@ -9,8 +9,10 @@ from sqlalchemy.orm import selectinload
 
 from app.db.errors import InvalidInput, NotFound, UploadTooLarge
 from app.db.models import ImportSource
-from app.tasks.create import new_import_task
+from app.db.queries import commit
+from app.tasks.create import TaskDispatcher, new_import_task
 from app.validate.import_sources import ImportAccepted, ImportSourcePage, ImportSourceRead
+from app.validate.task_messages import ImportTaskMessage
 
 
 # Возвращает страницу источников импорта с состоянием связанных задач.
@@ -43,12 +45,6 @@ async def get_source(session, id: int):
     return ImportSourceRead.model_validate(source)
 
 
-# Повторно отправляет импорт существующего источника без создания новой задачи.
-async def retry_source(session, id: int, dispatcher):
-    task = await dispatcher.send_import(session, id)
-    return ImportAccepted(task_id=task.id, import_source_id=id, status=task.status)
-
-
 # Сохраняет CSV, атомарно создаёт источник с задачей и публикует её после commit.
 async def upload_source(
     session,
@@ -59,7 +55,7 @@ async def upload_source(
     group_id: int,
     upload_dir: Path,
     max_bytes: int,
-    dispatcher,
+    dispatcher: TaskDispatcher,
 ):
     if type != "products":
         raise InvalidInput("Only products import is supported")
@@ -95,7 +91,7 @@ async def upload_source(
         # Завершает commit и отмечает, что сохранённый файл уже нельзя удалять при ошибке.
         async def finish_commit():
             nonlocal committed
-            await session.commit()
+            await commit(session)
             committed = True
 
         pending = asyncio.create_task(finish_commit())
@@ -111,6 +107,5 @@ async def upload_source(
             if created:
                 target.unlink(missing_ok=True)
         raise
-    # Keep the committed source/file if publication fails; retry uses the same ID.
-    outcome = await dispatcher.send_import(session, source.id)
+    outcome = await dispatcher.send(ImportTaskMessage(task_id=task.id, import_source_id=source.id))
     return ImportAccepted(task_id=task.id, import_source_id=source.id, status=outcome.status)

@@ -17,7 +17,6 @@ environment = "development"
 upload_dir = "var/uploads"
 import_batch_size = 1000
 import_max_file_size_mb = 200
-import_max_retries = 3
 
 # Один незавершённый CSV за раз в одном ImportWorker.
 rabbitmq_prefetch = 1

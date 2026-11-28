@@ -36,7 +36,8 @@ from app.routes.tags.root import router as tags_router
 from app.subscribers.task_results import register_results
 from app.tasks.create import PublishUnavailable, TaskDispatcher
 
-#111
+
+# 111
 # Создаёт FastAPI-приложение, подключает зависимости, маршруты и lifecycle ресурсов.
 def create_app(
     settings: MainSettings | None = None, *, database: Database | None = None, broker=None
@@ -72,15 +73,14 @@ def create_app(
         database, broker, settings.rabbitmq_publish_timeout
     )
 
-    # Возвращает 503 с ID сохранённой задачи и адресом её безопасного retry.
+    # Возвращает 503 с ID сохранённой задачи при неопределённой доставке.
     @application.exception_handler(PublishUnavailable)
     async def publish_unavailable(request: Request, exc: PublishUnavailable):
         return JSONResponse(
             status_code=503,
             content={
-                "detail": "Task saved, but delivery state could not be verified; inspect the task before retrying",
+                "detail": "Task saved, but delivery state could not be verified",
                 "task_id": exc.task_id,
-                "retry_url": exc.retry_url,
                 **(
                     {"import_source_id": exc.import_source_id}
                     if exc.import_source_id is not None

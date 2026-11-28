@@ -104,8 +104,12 @@ async def test_manual_schema_matches_models_and_startup_does_not_create_tables(d
             assert set(inspector.get_pk_constraint(name, schema=schema)["constrained_columns"]) == {
                 column.name for column in table.primary_key.columns
             }
-            assert {index["name"] for index in inspector.get_indexes(name, schema=schema)} == {
-                index.name for index in table.indexes
+            assert {
+                (index["name"], tuple(index["column_names"]), index["unique"])
+                for index in inspector.get_indexes(name, schema=schema)
+            } == {
+                (index.name, tuple(column.name for column in index.columns), index.unique)
+                for index in table.indexes
             }
             assert {
                 (

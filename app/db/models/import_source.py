@@ -18,13 +18,14 @@ class ImportSource(Base):
     __tablename__ = "import_sources"
     __table_args__ = (
         CheckConstraint("row_count >= 0", name="ck_import_sources_row_count"),
+        Index("uq_import_sources_filename", "filename", unique=True),
         Index("uq_import_sources_task_id", "task_id", unique=True),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     dt: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), index=True
     )
-    filename: Mapped[str] = mapped_column(String(255), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
     type: Mapped[str | None] = mapped_column(String(100))
     task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id"))
     imported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

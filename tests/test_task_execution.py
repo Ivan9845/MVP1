@@ -74,25 +74,28 @@ async def test_creation_commits_before_publish_and_uses_authenticated_initiator(
     assert forged.status_code == 422
 
 
-# Проверяет диагностику сбоя RabbitMQ и retry без создания второй Task.
-async def test_broker_failure_is_diagnostic_and_retry_does_not_duplicate(client, seeded, db, app):
+# Проверяет сохранённую диагностику сбоя и создание новой задачи при повторном запуске.
+async def test_broker_failure_is_diagnostic_and_new_run_creates_task(client, seeded, db, app):
+    payload = {"store_id": seeded["stores"][0]}
     app.state.broker.failure = True
-    failed = await client.post("/stores/tasks", json={"store_id": seeded["stores"][0]})
+    failed = await client.post("/stores/tasks", json=payload)
     assert failed.status_code == 503, failed.text
-    id = failed.json()["task_id"]
-    stored = (await client.get(f"/stores/tasks/{id}")).json()
+    assert "retry_url" not in failed.json()
+    task_id = failed.json()["task_id"]
+    stored = (await client.get(f"/stores/tasks/{task_id}")).json()
     assert (
         stored["status"] == "created" and stored["dt_published"] is None and stored["publish_error"]
     )
     assert stored["result"] is None and stored["error"] is None
     app.state.broker.failure = False
-    retry = await client.post(failed.json()["retry_url"])
-    assert retry.status_code == 200 and retry.json()["id"] == id
-    assert retry.json()["dt_published"] and not retry.json()["publish_error"]
-    assert (await client.post(failed.json()["retry_url"])).status_code == 409
+    response = await client.post("/stores/tasks", json=payload)
+    assert response.status_code == 201, response.text
+    new_task = response.json()
+    assert new_task["id"] != task_id
+    assert new_task["dt_published"] and not new_task["publish_error"]
     async with db.system_session() as session:
-        assert await session.scalar(select(func.count()).select_from(Task)) == 1
-    assert len(app.state.broker.messages) == 1
+        assert await session.scalar(select(func.count()).select_from(Task)) == 2
+    assert [body["task_id"] for body, _, _ in app.state.broker.messages] == [new_task["id"]]
 
 
 # Проверяет отказ неподдерживаемому типу без Task и публикации.
@@ -312,32 +315,11 @@ async def test_hub_queue_limits_disconnect_keepalive_and_shutdown():
     assert not hub.queues
 
 
-# Проверяет права на retry и единственную публикацию при параллельных запросах.
-async def test_retry_permissions_and_parallel_retry_use_one_publication(
-    raw_client, auth_users, auth_headers, app
-):
-    group_id = auth_users["groups"][0]
-    store = (
-        await raw_client.post(
-            "/stores",
-            json={"address": "Private retry", "group_id": group_id},
-            headers=auth_headers("operator.personal"),
-        )
-    ).json()
-    app.state.broker.failure = True
-    failed = await raw_client.post(
-        "/stores/tasks", json={"store_id": store["id"]}, headers=auth_headers()
-    )
-    assert failed.status_code == 503
-    url = failed.json()["retry_url"]
-    assert (await raw_client.post(url, headers=auth_headers("user_ab"))).status_code == 403
-    assert (await raw_client.post(url, headers=auth_headers("user_b"))).status_code == 404
-    app.state.broker.failure = False
-    responses = await asyncio.gather(
-        *(raw_client.post(url, headers=auth_headers()) for _ in range(2))
-    )
-    assert sorted(response.status_code for response in responses) == [200, 409]
-    assert len(app.state.broker.messages) == 1
+# Проверяет, что API больше не принимает запросы на повторную отправку существующей задачи.
+async def test_task_retry_endpoints_are_absent(client):
+    for resource in ("stores", "products", "sales", "salesmen"):
+        assert (await client.post(f"/{resource}/tasks/1/retry")).status_code == 404
+    assert (await client.post("/import/1/retry")).status_code == 404
 
 
 # Проверяет возврат существующего task_id при ошибке записи диагностики доставки.
@@ -351,7 +333,10 @@ async def test_delivery_record_db_error_still_returns_existing_task_id(
     monkeypatch.setattr(app.state.task_dispatcher, "_record", fail)
     response = await client.post("/stores/tasks", json={"store_id": seeded["stores"][0]})
     assert response.status_code == 503 and response.json()["task_id"] > 0
-    assert len(app.state.broker.messages) == 1
+    assert "retry_url" not in response.json()
+    assert [body["task_id"] for body, _, _ in app.state.broker.messages] == [
+        response.json()["task_id"]
+    ]
     async with db.system_session() as session:
         assert (await session.get(Task, response.json()["task_id"])).status == "created"
 
