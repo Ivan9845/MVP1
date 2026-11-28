@@ -6,7 +6,18 @@ from sqlalchemy.engine import make_url
 
 from app.core.config import Settings
 from app.core.db import Database
-from app.db.models import Base, ImportSource, Product, Task, User
+from app.db.models import (
+    Base,
+    Group,
+    ImportSource,
+    Product,
+    Salesman,
+    Store,
+    StoreSelector,
+    Tag,
+    Task,
+    User,
+)
 
 
 # Запрещает dev-команду для удалённой, production или неподходящей по имени БД.
@@ -100,6 +111,11 @@ async def create_schema(settings: Settings) -> None:
             for column, index_name in (
                 (Product.name, "uq_products_name"),
                 (ImportSource.filename, "uq_import_sources_filename"),
+                (Group.name, "uq_groups_name"),
+                (Salesman.name, "uq_salesmen_name"),
+                (StoreSelector.name, "uq_store_selectors_name"),
+                (Store.address, "uq_stores_address"),
+                (Tag.name, "uq_tags_name"),
             ):
                 duplicate = await connection.scalar(
                     select(column).group_by(column).having(func.count() > 1).limit(1)
@@ -114,7 +130,10 @@ async def create_schema(settings: Settings) -> None:
                 )
                 await connection.run_sync(lambda sync: index.create(sync, checkfirst=True))
             await connection.execute(
-                text("DROP INDEX IF EXISTS ix_products_name, ix_import_sources_filename")
+                text(
+                    "DROP INDEX IF EXISTS ix_products_name, ix_import_sources_filename, "
+                    "ix_salesmen_name, ix_store_selectors_name, ix_stores_address, ix_tags_name"
+                )
             )
     finally:
         await database.dispose()

@@ -34,7 +34,7 @@ RABBITMQ_URL=amqp://mvp:mvp-local-only@127.0.0.1:5672/
 
 Swagger: <http://127.0.0.1:8000/docs>. OpenAPI: <http://127.0.0.1:8000/openapi.json>. `GET /health` возвращает `{"status":"ok"}` — liveness процесса, не readiness БД.
 
-`create_schema` разрешена только для локальных *_dev/*_test и ENVIRONMENT != production. Создаёт отсутствующие таблицы, сохраняет записи и добавляет unique index uq_users_name к существующей dev-схеме. Дубли логинов требуют ручного согласования; сравнение регистрозависимое. API при старте DDL не выполняет.
+`create_schema` работает с локальными базами `*_dev` и `*_test` при `ENVIRONMENT != production`. Команда создаёт отсутствующие таблицы и добавляет уникальные индексы к существующей dev-схеме. При обнаружении дублей обновление завершается ошибкой. DDL выполняется отдельно от запуска API.
 
 [sql/schema.sql](sql/schema.sql) — полный DDL для новой пустой БД. [sql/stage3_auth_upgrade.sql](sql/stage3_auth_upgrade.sql) — проверка дубликатов и индекс users(name) для отдельного Alembic-проекта. Production-миграции здесь не запускаются; остальная бизнес-схема сохранена.
 
@@ -227,6 +227,8 @@ tests/                    # изолированные PostgreSQL-тесты
 ## БД и API
 
 Сохранены groups/users (M:N), stores/selectors (M:N), product→sales (1:N), sale/stores (M:N), nullable selector у Product/Salesman, Store→RulesList→Rule, Salesman→Achievement, ImportSource→Sale. Теги и задачи связаны M:N с Product/Sale/Store/Salesman. Прямых Product→Store и Store↔Salesman нет. Все даты timestamptz; статусы задач: created/failed/successful. Составные PK связей защищают от дублей. Всего 25 таблиц: 13 предметных, 11 association, demo_seed_runs.
+
+Поля `tags.name`, `stores.address`, `users.name`, `groups.name`, `salesmen.name` и `store_selectors.name` уникальны во всей соответствующей таблице, включая записи из разных групп. Сравнение учитывает регистр. При конфликте создания или обновления через API возвращается `409`. [SQL для внешнего Alembic](sql/catalog_uniqueness.sql)
 
 | Методы | URL |
 | --- | --- |

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import String
+from sqlalchemy import Index, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.models.base import Base
@@ -17,8 +17,9 @@ if TYPE_CHECKING:
 
 class Tag(Base):
     __tablename__ = "tags"
+    __table_args__ = (Index("uq_tags_name", "name", unique=True),)
     id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(255), index=True)
+    name: Mapped[str] = mapped_column(String(255))
     products: Mapped[list[Product]] = relationship(
         secondary="products_tags", back_populates="tags", lazy="raise", passive_deletes=True
     )

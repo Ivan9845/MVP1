@@ -2,14 +2,13 @@
 """Explicit store and selector operations, without HTTP or access filtering."""
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db.access import require_full_collection
 from app.db.models import Group, Store, StoreSelector
-from app.db.queries import text_filter
-from app.logic.errors import Conflict, NotFound
+from app.db.queries import commit, text_filter
+from app.logic.errors import NotFound
 from app.validate.stores import (
     SelectorCreate,
     SelectorPage,
@@ -89,11 +88,7 @@ async def create_store(session: AsyncSession, data: StoreCreate) -> Store:
     await _require_group(session, data.group_id)
     store = Store(address=data.address, group_id=data.group_id)
     session.add(store)
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise Conflict("Store could not be saved because a related record changed") from exc
+    await commit(session)
     return store
 
 
@@ -103,11 +98,7 @@ async def update_store(session: AsyncSession, store_id: int, data: StoreUpdate) 
     await _require_group(session, data.group_id)
     store.address = data.address
     store.group_id = data.group_id
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise Conflict("Store could not be saved because a related record changed") from exc
+    await commit(session)
     return store
 
 
@@ -168,13 +159,7 @@ async def create_selector(session: AsyncSession, data: SelectorCreate) -> StoreS
     stores = await _find_stores(session, data.stores)
     selector = StoreSelector(name=data.name, group_id=data.group_id, stores=stores)
     session.add(selector)
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise Conflict(
-            "Store selector could not be saved because a related record changed"
-        ) from exc
+    await commit(session)
     return selector
 
 
@@ -189,11 +174,5 @@ async def update_selector(
     selector.name = data.name
     selector.group_id = data.group_id
     selector.stores = stores
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise Conflict(
-            "Store selector could not be saved because a related record changed"
-        ) from exc
+    await commit(session)
     return selector

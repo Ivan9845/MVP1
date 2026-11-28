@@ -76,7 +76,9 @@ async def _seed_base(database: Database, *, seed: int, environment: str, passwor
             for i in range(15)
         ]
         stores = [
-            Store(address=fake.street_address(), group_id=groups[i % 6].id, tags=[], tasks=[])
+            Store(
+                address=fake.unique.street_address(), group_id=groups[i % 6].id, tags=[], tasks=[]
+            )
             for i in range(40)
         ]
         session.add_all(users + stores)
@@ -125,7 +127,7 @@ async def _seed_base(database: Database, *, seed: int, environment: str, passwor
             selector = rng.choice([item for item in selectors if item.group_id == group.id])
             salesmen.append(
                 Salesman(
-                    name=fake.name(),
+                    name=fake.unique.name(),
                     group_id=group.id,
                     store_selector_id=selector.id,
                     tags=[],

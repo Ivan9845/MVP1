@@ -29,7 +29,7 @@ async def test_store_list_default_and_page_totals(client, seeded):
             {"id": store_id, "address": address, "group_id": seeded[group]}
             for store_id, address, group in zip(
                 seeded["stores"],
-                ("Central", "North", "Central", "Southern Central"),
+                ("Central", "North", "Eastern Central", "Southern Central"),
                 ("group_a", "group_b", "group_b", "group_a"),
                 strict=True,
             )

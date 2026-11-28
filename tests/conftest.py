@@ -64,7 +64,7 @@ async def seeded(db):
         stores = [
             Store(address="Central", group_id=group_a.id),
             Store(address="North", group_id=group_b.id),
-            Store(address="Central", group_id=group_b.id),
+            Store(address="Eastern Central", group_id=group_b.id),
             Store(address="Southern Central", group_id=group_a.id),
         ]
         session.add_all(stores)
@@ -72,7 +72,7 @@ async def seeded(db):
         selectors = [
             StoreSelector(name="Daily", group_id=group_a.id, stores=stores[:2]),
             StoreSelector(name="Backup", group_id=group_b.id, stores=stores[2:3]),
-            StoreSelector(name="Daily", group_id=group_b.id, stores=[]),
+            StoreSelector(name="Daily reserve", group_id=group_b.id, stores=[]),
             StoreSelector(name="Daily extended", group_id=group_a.id, stores=[]),
         ]
         session.add_all(selectors)

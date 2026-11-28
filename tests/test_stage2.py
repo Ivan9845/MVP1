@@ -95,16 +95,25 @@ async def test_named_entities_create_get_update_and_filters(client, seeded, reso
     assert (await client.get(f"/{resource}/{item['id']}")).json() == response.json()
 
 
-# Проверяет глобальную уникальность имени товара при создании и обновлении.
-async def test_product_name_conflict_across_groups(client, seeded):
-    first = {"name": "Coffee", "group_id": seeded["group_a"]}
-    second = {"name": "Tea", "group_id": seeded["group_b"]}
-    assert (await client.post("/products", json=first)).status_code == 201
-    response = await client.post("/products", json=second)
+# Проверяет глобальную уникальность полей при создании и обновлении объектов разных групп.
+@pytest.mark.parametrize(
+    "path,field,extra",
+    [
+        ("/products", "name", {}),
+        ("/stores", "address", {}),
+        ("/stores/selector", "name", {"stores": []}),
+        ("/salesmen", "name", {}),
+    ],
+)
+async def test_conflict_across_groups(client, seeded, path, field, extra):
+    first = {**extra, field: "First value", "group_id": seeded["group_a"]}
+    second = {**extra, field: "Second value", "group_id": seeded["group_b"]}
+    assert (await client.post(path, json=first)).status_code == 201
+    response = await client.post(path, json=second)
     assert response.status_code == 201
-    duplicate = {**second, "name": first["name"]}
-    assert (await client.post("/products", json=duplicate)).status_code == 409
-    url = f"/products/{response.json()['id']}"
+    duplicate = {**second, field: first[field]}
+    assert (await client.post(path, json=duplicate)).status_code == 409
+    url = f"{path}/{response.json()['id']}"
     assert (await client.put(url, json=duplicate)).status_code == 409
     assert (await client.get(url)).json() == response.json()
 
@@ -194,6 +203,16 @@ async def test_all_resource_tags_reuse_add_replace_and_type_catalog(client, doma
     assert search.json()["items"] == [b]
     assert (await client.put(base, json={"tags": []})).json() == []
     assert (await client.get("/tags")).json()["total"] == 2
+
+
+# Проверяет конфликт имени тега в общем каталоге.
+async def test_tag_name_conflict(client):
+    payload = {"name": "Priority"}
+    created = await client.post("/tags", json=payload)
+    assert created.status_code == 201
+    duplicate = await client.post("/tags", json=payload)
+    assert duplicate.status_code == 409
+    assert (await client.get("/tags")).json()["items"] == [created.json()]
 
 
 # Проверяет создание и чтение задач всех ресурсов, фильтры и сохранённый результат.

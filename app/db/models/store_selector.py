@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ForeignKey, String
+from sqlalchemy import ForeignKey, Index, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.models.base import Base
@@ -18,9 +18,10 @@ if TYPE_CHECKING:
 
 class StoreSelector(Base):
     __tablename__ = "store_selectors"
+    __table_args__ = (Index("uq_store_selectors_name", "name", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
     group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False, index=True)
     group: Mapped[Group] = relationship(lazy="raise")
     products: Mapped[list[Product]] = relationship(back_populates="store_selector", lazy="raise")

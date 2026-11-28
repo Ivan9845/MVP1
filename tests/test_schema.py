@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 import asyncpg
+import pytest
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import make_url
 
@@ -82,6 +83,8 @@ async def test_manual_schema_matches_models_and_startup_does_not_create_tables(d
         group_id = await raw_connection.fetchval(
             "INSERT INTO groups(name) VALUES ('SQL bootstrap group') RETURNING id"
         )
+        with pytest.raises(asyncpg.UniqueViolationError, match="uq_groups_name"):
+            await raw_connection.execute("INSERT INTO groups(name) VALUES ('SQL bootstrap group')")
     finally:
         await raw_connection.close()
 

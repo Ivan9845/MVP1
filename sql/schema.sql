@@ -14,13 +14,15 @@ CREATE TABLE groups (
 	PRIMARY KEY (id)
 );
 
+CREATE UNIQUE INDEX uq_groups_name ON groups (name);
+
 CREATE TABLE tags (
 	id SERIAL NOT NULL, 
 	name VARCHAR(255) NOT NULL, 
 	PRIMARY KEY (id)
 );
 
-CREATE INDEX ix_tags_name ON tags (name);
+CREATE UNIQUE INDEX uq_tags_name ON tags (name);
 
 CREATE TABLE users (
 	id SERIAL NOT NULL, 
@@ -54,7 +56,7 @@ CREATE TABLE store_selectors (
 
 CREATE INDEX ix_store_selectors_group_id ON store_selectors (group_id);
 
-CREATE INDEX ix_store_selectors_name ON store_selectors (name);
+CREATE UNIQUE INDEX uq_store_selectors_name ON store_selectors (name);
 
 CREATE TABLE stores (
 	id SERIAL NOT NULL, 
@@ -64,7 +66,7 @@ CREATE TABLE stores (
 	FOREIGN KEY(group_id) REFERENCES groups (id)
 );
 
-CREATE INDEX ix_stores_address ON stores (address);
+CREATE UNIQUE INDEX uq_stores_address ON stores (address);
 
 CREATE INDEX ix_stores_group_id ON stores (group_id);
 
@@ -154,7 +156,7 @@ CREATE TABLE salesmen (
 
 CREATE INDEX ix_salesmen_group_id ON salesmen (group_id);
 
-CREATE INDEX ix_salesmen_name ON salesmen (name);
+CREATE UNIQUE INDEX uq_salesmen_name ON salesmen (name);
 
 CREATE INDEX ix_salesmen_store_selector_id ON salesmen (store_selector_id);
 
