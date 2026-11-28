@@ -36,7 +36,7 @@ from app.routes.tags.root import router as tags_router
 from app.subscribers.task_results import register_results
 from app.tasks.create import PublishUnavailable, TaskDispatcher
 
-
+#111
 # Создаёт FastAPI-приложение, подключает зависимости, маршруты и lifecycle ресурсов.
 def create_app(
     settings: MainSettings | None = None, *, database: Database | None = None, broker=None
