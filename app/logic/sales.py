@@ -1,13 +1,12 @@
 # Реализует операции с продажами, их фильтрами и связями с магазинами.
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.auth.permissions import require_admin
-from app.db.access import require_full_collection, scoped_any, session_context
+from app.db.access import link_exists, session_context, store_links_by_id, write_store_links
 from app.db.errors import InvalidInput
 from app.db.models import Group, ImportSource, Product, Sale, Store
-from app.db.queries import commit, load_ids, require
+from app.db.queries import commit, require
 from app.validate.sales import SaleCreate, SalePage, SaleRead, SaleUpdate
 
 
@@ -38,7 +37,7 @@ async def list_sales(
         if ids is not None:
             filters.append(column.in_(ids))
     if filter_store_ids is not None:
-        filters.append(scoped_any(session, Sale.stores, Store.id.in_(filter_store_ids)))
+        filters.append(link_exists(Sale.stores, filter_store_ids))
     if filter_dts is not None:
         filters.append(Sale.dt.in_(filter_dts))
     if dt_from is not None:
@@ -50,36 +49,25 @@ async def list_sales(
         await session.scalars(
             select(Sale)
             .where(*filters)
-            .options(selectinload(Sale.stores))
             .order_by(Sale.id)
             .offset((page_number - 1) * page_size)
             .limit(page_size)
         )
     ).all()
+    links = await store_links_by_id(session, Sale.stores, [row.id for row in rows])
     return SalePage(
-        items=[SaleRead.from_sale(row) for row in rows],
+        items=[SaleRead.from_sale(row, links[row.id]) for row in rows],
         page_number=page_number,
         page_size=page_size,
         total=total,
     )
 
 
-# Находит доступную продажу с магазинами и при необходимости блокирует запись.
-async def get_sale(session: AsyncSession, id: int, *, for_update=False):
-    statement = (
-        select(Sale)
-        .where(Sale.id == id)
-        .options(selectinload(Sale.stores))
-        .execution_options(populate_existing=True)
-    )
-    if for_update:
-        statement = statement.with_for_update()
-    item = await session.scalar(statement)
-    if item is None:
-        from app.db.errors import NotFound
-
-        raise NotFound("Sale not found")
-    return item
+# Возвращает доступную продажу с ID связанных магазинов.
+async def get_sale(session: AsyncSession, id: int) -> SaleRead:
+    item = await require(session, Sale, id)
+    links = await store_links_by_id(session, Sale.stores, [id])
+    return SaleRead.from_sale(item, links[id])
 
 
 # Создаёт продажу после проверки товара, источника и магазинов.
@@ -91,17 +79,16 @@ async def create_sale(session: AsyncSession, data: SaleCreate):
         if context is not None:
             require_admin(context)
         await require(session, ImportSource, data.import_source_id)
-    stores = await load_ids(session, Store, data.stores)
-    item = Sale(**data.model_dump(exclude={"stores"}), stores=stores)
+    item = Sale(**data.model_dump(exclude={"stores"}))
     session.add(item)
+    ids = await write_store_links(session, item, data.stores)
     await commit(session)
-    return item
+    return SaleRead.from_sale(item, ids)
 
 
 # Изменяет продажу и полностью заменяет её связи с магазинами.
 async def update_sale(session: AsyncSession, id: int, data: SaleUpdate):
-    item = await get_sale(session, id, for_update=True)
-    await require_full_collection(session, item, "stores")
+    item = await require(session, Sale, id, for_update=True)
     await require(session, Group, data.group_id)
     await require(session, Product, data.product_id)
     if data.import_source_id is not None and data.import_source_id != item.import_source_id:
@@ -109,36 +96,40 @@ async def update_sale(session: AsyncSession, id: int, data: SaleUpdate):
         if context is not None:
             require_admin(context)
         await require(session, ImportSource, data.import_source_id)
-    stores = await load_ids(session, Store, data.stores)
     item.dt = data.dt
     item.group_id = data.group_id
     item.product_id = data.product_id
     item.import_source_id = data.import_source_id
-    item.stores = stores
+    ids = await write_store_links(session, item, data.stores)
     await commit(session)
-    return item
+    return SaleRead.from_sale(item, ids)
 
 
-# Возвращает магазины, связанные с доступной продажей.
+# Возвращает доступные магазины для уже проверенной продажи.
+async def _visible_stores(session: AsyncSession, id: int):
+    statement = select(Store).where(link_exists(Store.sales, [id])).order_by(Store.id)
+    return list(await session.scalars(statement))
+
+
+# Возвращает данные магазинов, связанных с доступной продажей.
 async def get_stores(session: AsyncSession, id: int):
-    return (await get_sale(session, id)).stores
+    await require(session, Sale, id)
+    return await _visible_stores(session, id)
 
 
 # Полностью заменяет магазины продажи одной транзакцией.
 async def replace_stores(session: AsyncSession, id: int, ids: list[int]):
-    item = await get_sale(session, id, for_update=True)
-    await require_full_collection(session, item, "stores")
-    stores = await load_ids(session, Store, ids)
-    item.stores = stores
+    item = await require(session, Sale, id, for_update=True)
+    await write_store_links(session, item, ids)
+    stores = await _visible_stores(session, id)
     await commit(session)
     return stores
 
 
-# Добавляет доступный магазин к продаже без дублирования связи.
+# Добавляет связь продажи с магазином по ID без дублирования.
 async def add_store(session: AsyncSession, id: int, store_id: int):
-    item = await get_sale(session, id, for_update=True)
-    store = await require(session, Store, store_id)
-    if all(existing.id != store.id for existing in item.stores):
-        item.stores.append(store)
+    item = await require(session, Sale, id, for_update=True)
+    await write_store_links(session, item, [store_id], replace=False)
+    stores = await _visible_stores(session, id)
     await commit(session)
-    return await get_stores(session, id)
+    return stores

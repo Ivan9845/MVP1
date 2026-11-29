@@ -39,15 +39,6 @@ class StoreRead(BaseModel):
 class StoreWithRulesRead(StoreRead):
     rules_list_id: int | None
 
-    @classmethod
-    def from_store(cls, store):
-        return cls(
-            id=store.id,
-            address=store.address,
-            group_id=store.group_id,
-            rules_list_id=store.rules_list.id if store.rules_list is not None else None,
-        )
-
 
 class SelectorCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -73,12 +64,12 @@ class SelectorRead(BaseModel):
 
     # Преобразует подборку ORM в ответ API с упорядоченным списком ID магазинов.
     @classmethod
-    def from_selector(cls, selector) -> "SelectorRead":
+    def from_selector(cls, selector, stores: list[int]) -> "SelectorRead":
         return cls(
             id=selector.id,
             name=selector.name,
             group_id=selector.group_id,
-            stores=sorted(store.id for store in selector.stores),
+            stores=stores,
         )
 
 

@@ -28,14 +28,14 @@ class SaleRead(BaseModel):
 
     # Преобразует продажу ORM в ответ API со списком ID связанных магазинов.
     @classmethod
-    def from_sale(cls, sale):
+    def from_sale(cls, sale, stores: list[int]):
         return cls(
             id=sale.id,
             dt=sale.dt,
             group_id=sale.group_id,
             product_id=sale.product_id,
             import_source_id=sale.import_source_id,
-            stores=sorted(store.id for store in sale.stores),
+            stores=stores,
         )
 
 

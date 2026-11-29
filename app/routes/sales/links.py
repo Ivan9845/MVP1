@@ -23,7 +23,7 @@ async def replace_stores(id: Annotated[int, Path(gt=0)], data: StoresReplace, se
     return await sales.replace_stores(session, id, data.stores)
 
 
-# Добавляет доступный магазин к продаже без дублирования связи.
+# Добавляет связь продажи с магазином по ID без дублирования.
 @router.post("/{id}/stores/{store_id}", response_model=list[StoreRead])
 async def add_store(
     id: Annotated[int, Path(gt=0)], store_id: Annotated[int, Path(gt=0)], session: SessionDep

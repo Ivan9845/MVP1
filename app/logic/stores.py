@@ -3,9 +3,8 @@
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload, selectinload
 
-from app.db.access import require_full_collection
+from app.db.access import store_links_by_id, write_store_links
 from app.db.models import Group, RulesList, Store, StoreSelector
 from app.db.queries import commit, require, text_filter
 from app.logic.errors import NotFound
@@ -28,21 +27,6 @@ async def _require_group(session: AsyncSession, group_id: int) -> None:
         raise NotFound("Group not found")
 
 
-# Возвращает все доступные магазины по ID и отклоняет неполный набор.
-async def _find_stores(session: AsyncSession, store_ids: list[int]) -> list[Store]:
-    unique_ids = sorted(set(store_ids))
-    if not unique_ids:
-        return []
-    stores = list(
-        (
-            await session.scalars(select(Store).where(Store.id.in_(unique_ids)).order_by(Store.id))
-        ).all()
-    )
-    if len(stores) != len(unique_ids):
-        raise NotFound("One or more stores not found")
-    return stores
-
-
 # Возвращает страницу доступных магазинов с фильтрами и общим количеством.
 async def list_stores(
     session: AsyncSession,
@@ -62,14 +46,13 @@ async def list_stores(
         await session.scalars(
             select(Store)
             .where(*filters)
-            .options(joinedload(Store.rules_list))
             .order_by(Store.id)
             .offset((page_number - 1) * page_size)
             .limit(page_size)
         )
     ).all()
     return StorePage(
-        items=[StoreWithRulesRead.from_store(store) for store in stores],
+        items=[StoreWithRulesRead.model_validate(store) for store in stores],
         page_number=page_number,
         page_size=page_size,
         total=total,
@@ -79,14 +62,11 @@ async def list_stores(
 # Находит доступный магазин по ID или сообщает об отсутствии.
 async def get_store(session: AsyncSession, store_id: int) -> StoreWithRulesRead:
     store = await session.scalar(
-        select(Store)
-        .where(Store.id == store_id)
-        .options(joinedload(Store.rules_list))
-        .execution_options(populate_existing=True)
+        select(Store).where(Store.id == store_id).execution_options(populate_existing=True)
     )
     if store is None:
         raise NotFound("Store not found")
-    return StoreWithRulesRead.from_store(store)
+    return StoreWithRulesRead.model_validate(store)
 
 
 # Проверяет группу, создаёт магазин и сохраняет его в БД.
@@ -131,58 +111,45 @@ async def list_selectors(
         await session.scalars(
             select(StoreSelector)
             .where(*filters)
-            .options(selectinload(StoreSelector.stores))
             .order_by(StoreSelector.id)
             .offset((page_number - 1) * page_size)
             .limit(page_size)
         )
     ).all()
+    links = await store_links_by_id(session, StoreSelector.stores, [item.id for item in selectors])
     return SelectorPage(
-        items=[SelectorRead.from_selector(selector) for selector in selectors],
+        items=[SelectorRead.from_selector(selector, links[selector.id]) for selector in selectors],
         page_number=page_number,
         page_size=page_size,
         total=total,
     )
 
 
-# Находит подборку с магазинами и при необходимости блокирует её для изменения.
-async def get_selector(
-    session: AsyncSession, selector_id: int, *, for_update=False
-) -> StoreSelector:
-    statement = (
-        select(StoreSelector)
-        .where(StoreSelector.id == selector_id)
-        .options(selectinload(StoreSelector.stores))
-        .execution_options(populate_existing=True)
-    )
-    if for_update:
-        statement = statement.with_for_update()
-    selector = await session.scalar(statement)
-    if selector is None:
-        raise NotFound("Store selector not found")
-    return selector
+# Возвращает доступную подборку с ID связанных магазинов.
+async def get_selector(session: AsyncSession, selector_id: int) -> SelectorRead:
+    selector = await require(session, StoreSelector, selector_id)
+    links = await store_links_by_id(session, StoreSelector.stores, [selector_id])
+    return SelectorRead.from_selector(selector, links[selector_id])
 
 
-# Создаёт подборку и связывает её с указанными доступными магазинами.
-async def create_selector(session: AsyncSession, data: SelectorCreate) -> StoreSelector:
+# Создаёт подборку со связями на магазины по ID.
+async def create_selector(session: AsyncSession, data: SelectorCreate) -> SelectorRead:
     await _require_group(session, data.group_id)
-    stores = await _find_stores(session, data.stores)
-    selector = StoreSelector(name=data.name, group_id=data.group_id, stores=stores)
+    selector = StoreSelector(name=data.name, group_id=data.group_id)
     session.add(selector)
+    ids = await write_store_links(session, selector, data.stores)
     await commit(session)
-    return selector
+    return SelectorRead.from_selector(selector, ids)
 
 
 # Изменяет подборку и полностью заменяет список её магазинов.
 async def update_selector(
     session: AsyncSession, selector_id: int, data: SelectorUpdate
-) -> StoreSelector:
-    selector = await get_selector(session, selector_id, for_update=True)
-    await require_full_collection(session, selector, "stores")
+) -> SelectorRead:
+    selector = await require(session, StoreSelector, selector_id, for_update=True)
     await _require_group(session, data.group_id)
-    stores = await _find_stores(session, data.stores)
     selector.name = data.name
     selector.group_id = data.group_id
-    selector.stores = stores
+    ids = await write_store_links(session, selector, data.stores)
     await commit(session)
-    return selector
+    return SelectorRead.from_selector(selector, ids)

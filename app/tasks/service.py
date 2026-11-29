@@ -2,7 +2,7 @@
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.access import scoped_any
+from app.db.access import link_exists
 from app.db.errors import NotFound
 from app.db.models import Product, Sale, Salesman, Store, Task
 from app.db.queries import text_filter
@@ -26,15 +26,13 @@ async def list_tasks(
 ):
     model = _MODELS[resource]
     relation = getattr(Task, model.__tablename__)
-    filters = [scoped_any(session, relation)]
+    filters = [link_exists(relation, filter_entity_ids)]
     if filter_ids is not None:
         filters.append(Task.id.in_(filter_ids))
     if filter_types is not None:
         filters.append(text_filter(Task.type, filter_types))
     if filter_statuses is not None:
         filters.append(Task.status.in_(filter_statuses))
-    if filter_entity_ids is not None:
-        filters.append(scoped_any(session, relation, model.id.in_(filter_entity_ids)))
     total = await session.scalar(select(func.count()).select_from(Task).where(*filters))
     rows = (
         await session.scalars(
@@ -57,7 +55,7 @@ async def list_tasks(
 async def get_task(session: AsyncSession, resource: str, id: int):
     model = _MODELS[resource]
     task = await session.scalar(
-        select(Task).where(Task.id == id, scoped_any(session, getattr(Task, model.__tablename__)))
+        select(Task).where(Task.id == id, link_exists(getattr(Task, model.__tablename__)))
     )
     if task is None:
         raise NotFound("Task for this resource type not found")

@@ -67,16 +67,16 @@ async def list_sales(
 # Создаёт продажу после проверки товара, источника и магазинов.
 @router.post("", response_model=SaleRead, status_code=201)
 async def create_sale(data: SaleCreate, session: SessionDep):
-    return SaleRead.from_sale(await sales.create_sale(session, data))
+    return await sales.create_sale(session, data)
 
 
-# Находит доступную продажу с магазинами и при необходимости блокирует запись.
+# Возвращает доступную продажу с ID магазинов.
 @router.get("/{id}", response_model=SaleRead)
 async def get_sale(id: Annotated[int, Path(gt=0)], session: SessionDep):
-    return SaleRead.from_sale(await sales.get_sale(session, id))
+    return await sales.get_sale(session, id)
 
 
 # Изменяет продажу и полностью заменяет её связи с магазинами.
 @router.put("/{id}", response_model=SaleRead)
 async def update_sale(id: Annotated[int, Path(gt=0)], data: SaleUpdate, session: SessionDep):
-    return SaleRead.from_sale(await sales.update_sale(session, id, data))
+    return await sales.update_sale(session, id, data)

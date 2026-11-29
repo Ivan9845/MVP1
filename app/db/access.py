@@ -1,12 +1,9 @@
 # Ограничивает ORM-чтение и запись правами пользователя и запрещает обходы доступа.
-"""Fail-closed ORM scope. Engine connections and explicit system sessions are trusted.
+"""Fail-closed ORM scope. Engine connections and explicit system sessions are trusted."""
 
-Full collection replacement uses a narrow checked-ID read below because filtered
-relationships cannot reveal whether they contain inaccessible existing members.
-"""
-
-from sqlalchemy import and_, delete, event, false, inspect, select, text, true
+from sqlalchemy import delete, event, false, inspect, select, text, true
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, with_loader_criteria
 from sqlalchemy.orm.attributes import NO_VALUE, QueryableAttribute
 from sqlalchemy.sql import visitors
@@ -14,7 +11,7 @@ from sqlalchemy.sql.elements import ColumnClause, TextClause
 from sqlalchemy.sql.selectable import Alias, Select, TableClause
 
 from app.auth.permissions import AccessContext
-from app.db.errors import NotFound, PermissionDenied
+from app.db.errors import Conflict, NotFound, PermissionDenied
 from app.db.models import (
     Achievement,
     Group,
@@ -30,14 +27,17 @@ from app.db.models import (
     Task,
     User,
     associations,
+    stores_store_selectors,
 )
 
 PROTECTED_MODELS = (Store, StoreSelector, Product, Sale, Salesman, RulesList, Task)
 _LINK_READ = object()
-_SCOPED_EXISTS = object()
+_LINK_WRITE = object()
+_LINK_EXISTS = object()
 _SYSTEM_TOKEN = object()
 _INSERT_TAG_NAMES = object()
 _LOCK_TAG_CATALOG = object()
+_STORE_LINK_TABLES = {Sale: associations.sales_stores, StoreSelector: stores_store_selectors}
 
 _TAG_LINKS = (
     associations.stores_tags,
@@ -126,7 +126,7 @@ def session_context(session):
 
 # Строит SQL-условие видимости модели для текущего пользователя.
 def visible_clause(session, model):
-    """Explicit scope for correlated EXISTS; ordinary ORM SELECT uses the event."""
+    """Explicit scope for refreshing expired columns."""
     context, system = _scope(getattr(session, "sync_session", session))
     if system or context.is_admin:
         return true()
@@ -137,37 +137,20 @@ def visible_clause(session, model):
         return User.id == context.user_id
     if model is ImportSource:
         return false()
-    if model is Achievement:
-        return Achievement.salesman.has(Salesman.group_id.in_(groups))
-    if model is Rule:
-        return Rule.rules_list.has(RulesList.group_id.in_(groups))
     return true()
 
 
-# Проверяет наличие связанных записей с учётом их видимости пользователю.
-def scoped_any(session, relationship, criterion=None):
-    """A checked correlated EXISTS; bare relationship.any() is conservatively rejected.
-
-    Loader criteria do not reliably scope comparator-generated EXISTS subqueries.
-    This helper permits only expressions over the target's mapped attributes.
-    """
-    if getattr(relationship, "_of_type", None) is not None:
-        raise PermissionDenied(
-            "Use a plain relationship in scoped_any; aliases are supported in SELECT/JOIN"
-        )
-    target = relationship.property.mapper.class_
-    if criterion is not None:
-        for element in visitors.iterate(criterion):
-            if isinstance(element, (TextClause, Select)):
-                raise PermissionDenied("EXISTS criteria must use mapped target attributes")
-            if isinstance(element, ColumnClause):
-                mapper = element._annotations.get("parentmapper")
-                if mapper is None or mapper.class_ is not target:
-                    raise PermissionDenied("EXISTS criteria must use mapped target attributes")
-    conditions = [visible_clause(session, target)]
-    if criterion is not None:
-        conditions.append(criterion)
-    return relationship.any(and_(*conditions))._annotate({"_rls_exists": _SCOPED_EXISTS})
+# Проверяет наличие связей по ID в таблице M:N.
+def link_exists(relationship, ids: list[int] | None = None):
+    relation = relationship.property
+    if relation.secondary is None:
+        raise ValueError("link_exists requires a many-to-many relationship")
+    _, parent_id = relation.synchronize_pairs[0]
+    _, related_id = relation.secondary_synchronize_pairs[0]
+    statement = select(parent_id).where(parent_id == relationship.class_.id)
+    if ids is not None:
+        statement = statement.where(related_id.in_(ids))
+    return statement.exists()._annotate({"_link_exists": _LINK_EXISTS})
 
 
 # Отклоняет SQL-конструкции, способные обойти проверки доступа.
@@ -205,7 +188,7 @@ def _check_statement(state):
         if id(element) in relationship_joins:
             pending.extend(relationship_joins[id(element)])
             continue
-        if element._annotations.get("_rls_exists") is _SCOPED_EXISTS:
+        if element._annotations.get("_link_exists") is _LINK_EXISTS:
             continue
         if isinstance(element, QueryableAttribute):
             # Relationship joins contain ORM-generated unannotated secondary
@@ -238,16 +221,22 @@ def _check_statement(state):
         pending.extend(element.get_children())
 
 
-# Добавляет ограничения по группам и родителям к обычным ORM-чтениям.
+# Добавляет ограничения доступа к обычным ORM-чтениям.
 @event.listens_for(ScopedSession, "do_orm_execute")
 def filter_reads(state):
     context, system = _scope(state.session)
     if system:
         return
     if state.execution_options.get("_checked_link_ids") is _LINK_READ:
-        # Only _full_collection below constructs this internal, ID-only SELECT.
+        # Internal reads return only IDs needed to work with relationships.
         if not state.is_select:
             raise PermissionDenied("The link check is read-only")
+        return
+    if state.execution_options.get("_write_store_links") is _LINK_WRITE:
+        if not (state.is_insert or state.is_delete) or (
+            state.statement.table not in _STORE_LINK_TABLES.values()
+        ):
+            raise PermissionDenied("This operation only writes store links")
         return
     if state.execution_options.get("_insert_tag_names") is _INSERT_TAG_NAMES:
         # Only insert_tag_names constructs this name-only INSERT for an authorised record.
@@ -273,10 +262,6 @@ def filter_reads(state):
         )
     statement = statement.options(
         with_loader_criteria(User, lambda cls: cls.id == user_id, include_aliases=True),
-        with_loader_criteria(Rule, visible_clause(state.session, Rule), include_aliases=True),
-        with_loader_criteria(
-            Achievement, visible_clause(state.session, Achievement), include_aliases=True
-        ),
         with_loader_criteria(ImportSource, false(), include_aliases=True),
     )
     if state.is_column_load:
@@ -299,47 +284,70 @@ def _check_cached(session, value):
         raise NotFound("User not found")
     if isinstance(value, ImportSource):
         raise NotFound("ImportSource not found")
-    if isinstance(value, (Rule, Achievement)) and state.persistent:
-        model = type(value)
-        if session.scalar(select(model.id).where(model.id == value.id)) is None:
-            raise NotFound("Record not found")
 
 
-# Проверяет, что заменяемая коллекция не содержит скрытых связанных записей.
-def _full_collection(session, parent, name, *, lock=False):
-    context, system = _scope(session)
-    if system or context.is_admin or inspect(parent).pending:
-        return
-    relation = inspect(type(parent)).relationships[name]
-    target = relation.mapper.class_
-    if target not in PROTECTED_MODELS and target not in (Rule, Achievement):
-        return
-    if relation.secondary is not None:
-        parent_column = relation.synchronize_pairs[0][1]
-        target_column = relation.secondary_synchronize_pairs[0][1]
-        statement = select(target_column).where(parent_column == parent.id)
-    else:
-        parent_column, child_column = relation.local_remote_pairs[0]
-        statement = select(target.__table__.c.id).where(
-            child_column == getattr(parent, parent_column.key)
-        )
-    if lock:
-        statement = statement.with_for_update()
-    # This bypass can only return link IDs, after the parent was checked below.
-    parent_model = type(parent)
-    if session.scalar(select(parent_model.id).where(parent_model.id == parent.id)) is None:
-        raise NotFound("Record not found")
-    ids = set(session.scalars(statement.execution_options(_checked_link_ids=_LINK_READ)))
-    if ids:
-        visible = set(session.scalars(select(target.id).where(target.id.in_(ids))))
-        if visible != ids:
-            raise NotFound("The collection contains inaccessible records; replacement denied")
+# Читает ID магазинов для уже загруженных доступных продаж или подборок.
+async def store_links_by_id(session, relationship, ids: list[int]) -> dict[int, list[int]]:
+    links = {id: [] for id in ids}
+    if not ids:
+        return links
+    relation = relationship.property
+    _, parent_id = relation.synchronize_pairs[0]
+    _, store_id = relation.secondary_synchronize_pairs[0]
+    statement = (
+        select(parent_id, store_id)
+        .where(parent_id.in_(ids))
+        .order_by(parent_id, store_id)
+        .execution_options(_checked_link_ids=_LINK_READ)
+    )
+    for id, linked_store_id in await session.execute(statement):
+        links[id].append(linked_store_id)
+    return links
 
 
-# Асинхронно проверяет доступ ко всем текущим связям перед полной заменой.
-async def require_full_collection(session, parent, name):
-    """Validate removals too, before replacing a filtered collection."""
-    await session.run_sync(lambda sync: _full_collection(sync, parent, name))
+# Сохраняет связи с магазинами по ID в транзакции уже проверенной продажи или подборки.
+async def write_store_links(session, parent, ids: list[int], *, replace: bool = True) -> list[int]:
+    model = type(parent)
+    table = _STORE_LINK_TABLES[model]
+    _, parent_id = model.stores.property.synchronize_pairs[0]
+    ids = sorted(set(ids))
+    try:
+        await session.flush()
+        state = inspect(parent)
+        if state.session is not session.sync_session or not state.persistent:
+            raise PermissionDenied("Store links require a saved sale or selector")
+        context = session_context(session)
+        if context is not None:
+            await session.run_sync(lambda sync: _lock_write_identity(sync, context))
+        await session.run_sync(lambda sync: _check_persistent(sync, parent))
+        if ids:
+            store_id = Store.__table__.c.id
+            statement = (
+                select(store_id)
+                .where(store_id.in_(ids))
+                .order_by(store_id)
+                .with_for_update(read=True, key_share=True)
+                .execution_options(_checked_link_ids=_LINK_READ)
+            )
+            if list(await session.scalars(statement)) != ids:
+                raise NotFound("One or more stores not found")
+        if replace:
+            await session.execute(
+                delete(table)
+                .where(parent_id == parent.id)
+                .execution_options(_write_store_links=_LINK_WRITE)
+            )
+        if ids:
+            await session.execute(
+                insert(table)
+                .on_conflict_do_nothing()
+                .execution_options(_write_store_links=_LINK_WRITE),
+                [{parent_id.name: parent.id, "store_id": id} for id in ids],
+            )
+    except IntegrityError as exc:
+        await session.rollback()
+        raise Conflict("The operation conflicts with an existing record or relationship") from exc
+    return ids
 
 
 # Блокирует строку пользователя и сверяет актуальные права с контекстом запроса.
@@ -370,18 +378,10 @@ def _check_persistent(session, value):
     if not state.persistent:
         return
     model = type(value)
-    if model in PROTECTED_MODELS or model in (Rule, Achievement):
+    if model in PROTECTED_MODELS:
         # A fresh scalar SELECT ignores identity-map values and locks the actual
         # database row before any UPDATE/DELETE, including group transfers.
-        statement = select(model.id).where(model.id == value.id)
-        if model is Rule:
-            statement = statement.join(Rule.rules_list).with_for_update(of=(Rule, RulesList))
-        elif model is Achievement:
-            statement = statement.join(Achievement.salesman).with_for_update(
-                of=(Achievement, Salesman)
-            )
-        else:
-            statement = statement.with_for_update()
+        statement = select(model.id).where(model.id == value.id).with_for_update()
         if session.scalar(statement) is None:
             raise NotFound("Record not found")
 
@@ -477,6 +477,20 @@ def _lock_store_rules_list(session, store):
             raise NotFound("RulesList not found")
 
 
+# При удалении списка PostgreSQL изменяет поле rules_list_id в магазинах.
+def _check_rules_list_delete(session, rules_list, group_ids):
+    stores = Store.__table__
+    statement = (
+        select(stores.c.group_id)
+        .where(stores.c.rules_list_id == rules_list.id)
+        .order_by(stores.c.id)
+        .with_for_update()
+        .execution_options(_checked_link_ids=_LINK_READ)
+    )
+    if not group_ids.issuperset(session.scalars(statement)):
+        raise NotFound("The rules list is linked to inaccessible stores")
+
+
 # Проверяет группу, родителей и изменённые связи перед сохранением ORM-объектов.
 @event.listens_for(ScopedSession, "before_flush")
 def filter_writes(session, flush_context, instances):
@@ -533,10 +547,9 @@ def filter_writes(session, flush_context, instances):
                     ) is None:
                         raise NotFound("RulesList not found")
                 if isinstance(value, RulesList) and value in session.deleted:
-                    _full_collection(session, value, "stores", lock=True)
+                    _check_rules_list_delete(session, value, context.group_ids)
         elif isinstance(value, (Rule, Achievement)):
-            if not context.is_admin:
-                _check_persistent(session, value)
+            continue
         elif isinstance(value, User):
             raise PermissionDenied(
                 "User and membership changes require the audited administration service"
@@ -557,11 +570,6 @@ def filter_writes(session, flush_context, instances):
             raise PermissionDenied("This model has no scoped write policy")
         if value in session.deleted:
             continue
-        if isinstance(value, Rule):
-            history = state.attrs.rules_list.history
-            if history.added and history.added[0] is None and history.deleted:
-                # Owned Rule removed by delete-orphan; old parent was checked.
-                continue
         if isinstance(value, Product):
             _parent(
                 session, value, "store_selector", StoreSelector, "store_selector_id", optional=True
@@ -576,11 +584,9 @@ def filter_writes(session, flush_context, instances):
                 source_history = state.attrs.import_source_id.history
                 if source_history.has_changes() and value.import_source_id is not None:
                     raise PermissionDenied("Only administrators may assign an import source")
-        elif isinstance(value, Rule):
-            _parent(session, value, "rules_list", RulesList, "rules_list_id")
-        elif isinstance(value, Achievement):
-            _parent(session, value, "salesman", Salesman, "salesman_id")
         for relationship in state.mapper.relationships:
+            if relationship.secondary is not None:
+                continue
             if isinstance(value, Store) and relationship.key == "rules_list":
                 continue  # Both ends of this link are checked above.
             history = state.attrs[relationship.key].history

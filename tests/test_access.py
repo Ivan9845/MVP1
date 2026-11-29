@@ -8,7 +8,7 @@ from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy.orm.exc import ObjectDeletedError
 
 from app.auth.permissions import AccessContext
-from app.db.access import PROTECTED_MODELS, scoped_any
+from app.db.access import PROTECTED_MODELS, link_exists
 from app.db.errors import NotFound, PermissionDenied
 from app.db.models import (
     Achievement,
@@ -130,7 +130,8 @@ async def test_read_matrix_all_models_plain_get_alias_and_count(
 ):
     async with db.session(context(auth_users, name)) as session:
         for model in (*PROTECTED_MODELS, Rule, Achievement):
-            expected = [security_data[model][i] for i in indices]
+            visible = indices if model in PROTECTED_MODELS else range(3)
+            expected = [security_data[model][i] for i in visible]
             assert list(await session.scalars(select(model.id).order_by(model.id))) == expected, (
                 model.__name__
             )
@@ -138,7 +139,7 @@ async def test_read_matrix_all_models_plain_get_alias_and_count(
             alias = aliased(model)
             assert list(await session.scalars(select(alias.id).order_by(alias.id))) == expected
             for index, id in enumerate(security_data[model]):
-                assert (await session.get(model, id) is not None) == (index in indices)
+                assert (await session.get(model, id) is not None) == (index in visible)
 
 
 # Проверяет через HTTP списки, total, чужие ID и вложенные объекты для разных ролей.
@@ -305,8 +306,8 @@ async def test_no_context_fake_system_flags_direct_connection_and_legacy_bulk_fa
         assert await session.scalar(select(func.count()).select_from(Store)) == 3
 
 
-# Проверяет, что EXISTS-фильтры и чтение тегов не раскрывают скрытые связи.
-async def test_exists_filters_and_tag_reads_cannot_infer_hidden_links(
+# Проверяет фильтрацию по ID связей и отдельную проверку доступа к объектам.
+async def test_filters_use_link_ids_and_tag_reads_check_the_object(
     raw_client, auth_headers, db, auth_users, security_data
 ):
     async with db.system_session() as session:
@@ -341,15 +342,15 @@ async def test_exists_filters_and_tag_reads_cannot_infer_hidden_links(
         headers=auth_headers(),
     )
     assert response.status_code == 200, response.text
-    assert response.json()["total"] == 0
+    assert [task["id"] for task in response.json()["items"]] == [security_data[Task][0]]
     async with db.session(context(auth_users, "user_a")) as session:
         assert set(await session.scalars(select(Tag.name))) == {"Visible tag", "Hidden tag"}
         with pytest.raises(PermissionDenied):
             await session.scalar(select(Tag).where(Tag.products.any()))
-        assert [
-            tag.id
-            for tag in await session.scalars(select(Tag).where(scoped_any(session, Tag.products)))
-        ] == [visible_tag_id]
+        assert set(await session.scalars(select(Tag.name).where(link_exists(Tag.products)))) == {
+            "Visible tag",
+            "Hidden tag",
+        }
 
 
 # Проверяет создание тегов обычным пользователем только при доступе к объекту.
@@ -435,8 +436,8 @@ async def test_parallel_tag_assignments_reuse_one_name(
         assert list(await session.scalars(select(Tag.id))) == [tag["id"]]
 
 
-# Проверяет запись, смену группы и атомарный отказ при недоступной связи.
-async def test_writes_group_transfer_and_forbidden_relationships_are_atomic(
+# Проверяет доступ к записям и сохранение межгрупповых связей магазинов.
+async def test_group_transfer_and_store_link_writes(
     raw_client, auth_headers, auth_users, security_data
 ):
     group_a, group_b, group_c = auth_users["groups"]
@@ -478,25 +479,45 @@ async def test_writes_group_transfer_and_forbidden_relationships_are_atomic(
         )
     ).status_code == 200
     selector = f"/stores/selector/{security_data[StoreSelector][1]}"
-    original = (await raw_client.get(selector, headers=auth_headers("user_b"))).json()
+    store_ids = security_data[Store][1:3]
+    allowed = await raw_client.put(
+        selector,
+        json={"name": "Across groups", "group_id": group_b, "stores": store_ids},
+        headers=auth_headers("user_b"),
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["stores"] == store_ids
     denied = await raw_client.put(
         selector,
         json={
             "name": "Must not save",
             "group_id": group_b,
-            "stores": [security_data[Store][1], security_data[Store][2]],
+            "stores": [store_ids[0], 999999],
         },
         headers=auth_headers("user_b"),
     )
     assert denied.status_code == 404, denied.text
-    assert (await raw_client.get(selector, headers=auth_headers("user_b"))).json() == original
-    sale = f"/sales/{security_data[Sale][0]}/stores"
-    denied = await raw_client.put(
-        sale, json={"stores": [security_data[Store][1]]}, headers=auth_headers()
+    assert (await raw_client.get(selector, headers=auth_headers("user_b"))).json() == allowed.json()
+    sale = f"/sales/{security_data[Sale][0]}"
+    linked = await raw_client.put(
+        f"{sale}/stores", json={"stores": [store_ids[0]]}, headers=auth_headers()
     )
-    assert denied.status_code == 404
+    assert linked.status_code == 200, linked.text
+    assert linked.json() == []
+    added = await raw_client.post(f"{sale}/stores/{store_ids[1]}", headers=auth_headers())
+    assert added.status_code == 200, added.text
+    assert (await raw_client.get(sale, headers=auth_headers())).json()["stores"] == store_ids
+    filtered = await raw_client.get(
+        "/sales", params={"filter_store_id[]": store_ids[1]}, headers=auth_headers()
+    )
+    assert filtered.status_code == 200, filtered.text
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["items"][0]["stores"] == store_ids
+    assert (await raw_client.get(f"{sale}/stores", headers=auth_headers())).json() == []
+    foreign_sale = await raw_client.get(f"{sale}/stores", headers=auth_headers("user_b"))
+    assert foreign_sale.status_code == 404, foreign_sale.text
     assert (
-        await raw_client.post(f"{sale}/{security_data[Store][1]}", headers=auth_headers())
+        await raw_client.get(f"/stores/{store_ids[0]}", headers=auth_headers())
     ).status_code == 404
     assert (
         await raw_client.post(
@@ -543,8 +564,8 @@ async def test_catalogs_and_user_membership_require_admin(
     assert [item["id"] for item in page.json()["items"]] == security_data[Product][1:2]
 
 
-# Проверяет отказ полной замены коллекции, содержащей скрытые текущие связи.
-async def test_hidden_existing_links_cannot_be_silently_left_by_full_replacement(
+# Проверяет полную замену связей подборки, включая магазины других групп.
+async def test_full_replacement_clears_links_to_other_groups(
     raw_client, auth_headers, db, security_data
 ):
     async with db.system_session() as session:
@@ -558,19 +579,19 @@ async def test_hidden_existing_links_cannot_be_silently_left_by_full_replacement
     own = await raw_client.get(
         f"/stores/selector/{security_data[StoreSelector][0]}", headers=auth_headers()
     )
-    assert own.json()["stores"] == security_data[Store][:1]
+    assert own.json()["stores"] == security_data[Store][:2]
     response = await raw_client.put(
         f"/stores/selector/{security_data[StoreSelector][0]}",
         json={"name": own.json()["name"], "group_id": own.json()["group_id"], "stores": []},
         headers=auth_headers(),
     )
-    assert response.status_code == 404, response.text
+    assert response.status_code == 200, response.text
     assert (
         await raw_client.get(
             f"/stores/selector/{security_data[StoreSelector][0]}",
             headers=auth_headers("operator.personal"),
         )
-    ).json()["stores"] == security_data[Store][:2]
+    ).json()["stores"] == []
 
 
 # Проверяет невозможность включить system-доступ через HTTP-параметры.

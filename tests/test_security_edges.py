@@ -68,8 +68,8 @@ async def test_create_and_update_access_for_all_crud_resources(
     assert (await raw_client.get(path, headers=auth_headers("operator.personal"))).json() == before
 
 
-# Проверяет защиту вложенных записей и объектов из кэша через права родителей.
-async def test_nested_writes_and_cached_children_cannot_bypass_parents(
+# Проверяет доступ к родителям в HTTP и отсутствие ORM-фильтра на их дочерних строках.
+async def test_nested_routes_check_parent_and_children_have_no_separate_scope(
     db, auth_users, security_data, raw_client, auth_headers
 ):
     assert (
@@ -86,28 +86,26 @@ async def test_nested_writes_and_cached_children_cannot_bypass_parents(
             headers=auth_headers(),
         )
     ).status_code == 404
-    for model, fk, parent_id in (
-        (Rule, "rules_list_id", security_data[RulesList][1]),
-        (Achievement, "salesman_id", security_data[Salesman][1]),
+    for child in (
+        Rule(rules_list_id=security_data[RulesList][1], rule="New child"),
+        Achievement(salesman_id=security_data[Salesman][1], description="New child"),
     ):
         async with db.session(context(auth_users, "user_a")) as session:
-            value = model(
-                **{fk: parent_id, "rule" if model is Rule else "description": "Forbidden"}
-            )
-            session.add(value)
-            with pytest.raises(NotFound):
-                await session.flush()
-    for model in (Store, Rule, Achievement):
-        async with db.system_session() as session:
-            value = await session.get(model, security_data[model][1])
-            session.expunge(value)
-        async with db.session(context(auth_users, "user_a")) as session:
-            session.add(value)
-            with pytest.raises(NotFound):
-                await session.get(model, value.id)
+            session.add(child)
+            await session.flush()
+            model = type(child)
+            assert await session.get(model, child.id) is child
+            assert await session.get(model, security_data[model][1]) is not None
+    async with db.system_session() as session:
+        store = await session.get(Store, security_data[Store][1])
+        session.expunge(store)
+    async with db.session(context(auth_users, "user_a")) as session:
+        session.add(store)
+        with pytest.raises(NotFound):
+            await session.get(Store, store.id)
 
 
-# Проверяет доступ к обеим сторонам связи магазина со списком и при каскадной отвязке.
+# Проверяет выдачу ID списка и групповые права при чтении списка, назначении и отвязке.
 async def test_store_rules_link_checks_both_groups(raw_client, auth_headers, auth_users, security_data):
     group_a, group_b, _ = auth_users["groups"]
     own_list, foreign_list, _ = security_data[RulesList]
@@ -128,12 +126,15 @@ async def test_store_rules_link_checks_both_groups(raw_client, auth_headers, aut
     shared = await raw_client.put(store_path, json=link, headers=headers_ab)
     assert shared.status_code == 200, shared.text
     assert shared.json()["rules_list_id"] == foreign_list
-    assert (await raw_client.get(store_path, headers=headers_a)).json()["rules_list_id"] is None
-    assert (await raw_client.get("/stores", headers=headers_a)).json()["items"][0][
-        "rules_list_id"
-    ] is None
+    own_store = await raw_client.get(store_path, headers=headers_a)
+    assert own_store.status_code == 200, own_store.text
+    assert own_store.json()["rules_list_id"] == foreign_list
+    stores = await raw_client.get("/stores", headers=headers_a)
+    assert stores.status_code == 200, stores.text
+    assert stores.json()["items"][0]["rules_list_id"] == foreign_list
     unchanged = await raw_client.put(store_path, json=data, headers=headers_a)
     assert unchanged.status_code == 200, unchanged.text
+    assert unchanged.json()["rules_list_id"] == foreign_list
     for replacement in (None, own_list, foreign_list):
         denied = await raw_client.put(
             store_path, json={**data, "rules_list_id": replacement}, headers=headers_a
@@ -141,6 +142,7 @@ async def test_store_rules_link_checks_both_groups(raw_client, auth_headers, aut
         assert denied.status_code == 404, denied.text
 
     list_path = f"/rules-lists/{foreign_list}"
+    assert (await raw_client.get(list_path, headers=headers_a)).status_code == 404
     assert (await raw_client.get(list_path, headers=headers_b)).status_code == 200
     added = await raw_client.post(f"{list_path}/rules", json={"rule": "New rule"}, headers=headers_b)
     assert added.status_code == 201, added.text

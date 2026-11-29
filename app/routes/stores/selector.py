@@ -34,18 +34,16 @@ async def list_selectors(
     )
 
 
-# Создаёт подборку и связывает её с указанными доступными магазинами.
+# Создаёт подборку и связывает её с указанными ID магазинов.
 @router.post("", response_model=SelectorRead, status_code=201)
 async def create_selector(data: SelectorCreate, session: SessionDep):
-    selector = await stores.create_selector(session, data)
-    return SelectorRead.from_selector(selector)
+    return await stores.create_selector(session, data)
 
 
-# Находит подборку с магазинами и при необходимости блокирует её для изменения.
+# Возвращает доступную подборку с ID магазинов.
 @router.get("/{id}", response_model=SelectorRead)
 async def get_selector(id: Annotated[int, Path(gt=0)], session: SessionDep):
-    selector = await stores.get_selector(session, id)
-    return SelectorRead.from_selector(selector)
+    return await stores.get_selector(session, id)
 
 
 # Изменяет подборку и полностью заменяет список её магазинов.
@@ -53,5 +51,4 @@ async def get_selector(id: Annotated[int, Path(gt=0)], session: SessionDep):
 async def update_selector(
     id: Annotated[int, Path(gt=0)], data: SelectorUpdate, session: SessionDep
 ):
-    selector = await stores.update_selector(session, id, data)
-    return SelectorRead.from_selector(selector)
+    return await stores.update_selector(session, id, data)
