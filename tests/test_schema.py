@@ -154,3 +154,51 @@ async def test_manual_schema_matches_models_and_startup_does_not_create_tables(d
     )
     assert selector.status_code == 201, selector.text
     assert selector.json()["stores"] == [store.json()["id"]]
+
+
+# Проверяет перенос связей старой схемы и откат при смешанных группах.
+@pytest.mark.parametrize("mixed_groups", [False, True])
+async def test_rules_lists_upgrade_preserves_rules_and_group_boundaries(db, mixed_groups):
+    schema = db.engine.get_execution_options()["schema_translate_map"][None]
+    url = make_url(os.environ["TEST_DATABASE_URL"]).set(drivername="postgresql")
+    connection = await asyncpg.connect(
+        dsn=url.render_as_string(hide_password=False), server_settings={"search_path": schema}
+    )
+    try:
+        await connection.execute("""
+            ALTER TABLE stores DROP COLUMN rules_list_id;
+            ALTER TABLE rules_lists DROP COLUMN name,
+                ADD COLUMN store_id INTEGER NOT NULL REFERENCES stores(id);
+            INSERT INTO groups (name) VALUES ('A'), ('B');
+            INSERT INTO stores (address, group_id) VALUES ('First', 1), ('Second', 2), ('Empty', 1);
+            INSERT INTO rules_lists (id, store_id, group_id) VALUES (20, 1, 1), (10, 1, 1), (30, 2, 2);
+            INSERT INTO rules (id, rules_list_id, rule) VALUES (1, 20, 'One'), (2, 10, 'Two'), (3, 30, 'Three');
+        """)
+        upgrade = (PROJECT_ROOT / "sql/rules_lists_upgrade.sql").read_text(encoding="utf-8")
+        if mixed_groups:
+            await connection.execute("UPDATE rules_lists SET group_id = 2 WHERE id = 20")
+            with pytest.raises(asyncpg.RaiseError, match="different groups"):
+                async with connection.transaction():
+                    await connection.execute(upgrade)
+            assert await connection.fetchval("SELECT store_id FROM rules_lists WHERE id = 20") == 1
+            assert await connection.fetchval("SELECT rules_list_id FROM rules WHERE id = 1") == 20
+            with pytest.raises(asyncpg.UndefinedColumnError):
+                await connection.fetchval("SELECT rules_list_id FROM stores LIMIT 1")
+            return
+
+        async with connection.transaction():
+            await connection.execute(upgrade)
+        stores = await connection.fetch("SELECT rules_list_id FROM stores ORDER BY id")
+        assert [row["rules_list_id"] for row in stores] == [10, 30, None]
+        lists = await connection.fetch("SELECT id, name, group_id FROM rules_lists ORDER BY id")
+        assert [(row["id"], row["group_id"]) for row in lists] == [(10, 1), (20, 1), (30, 2)]
+        assert len({row["name"] for row in lists if row["name"].strip()}) == 3
+        rules = await connection.fetch("SELECT id, rules_list_id, rule FROM rules ORDER BY id")
+        assert [tuple(row) for row in rules] == [(1, 10, "One"), (2, 10, "Two"), (3, 30, "Three")]
+        with pytest.raises(asyncpg.NotNullViolationError):
+            await connection.execute("UPDATE rules_lists SET name = NULL WHERE id = 10")
+        await connection.execute("DELETE FROM rules_lists WHERE id = 10")
+        assert await connection.fetchval("SELECT rules_list_id FROM stores WHERE id = 1") is None
+        assert await connection.fetchval("SELECT count(*) FROM rules") == 1
+    finally:
+        await connection.close()

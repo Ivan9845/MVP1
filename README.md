@@ -168,9 +168,9 @@ current_user по sub находит пользователя с актуаль�
 
 **Store, StoreSelector, Product, Sale, Salesman, RulesList, Task.**
 
-Обычный пользователь видит group_id только из своих групп; без групп — пустые списки и total=0. Admin видит все группы. Проверены SELECT, JOIN, mapped aliases, selectinload/joinedload/lazyload, get/identity map, refresh истёкших колонок и ORM-агрегаты. Чужой ID даёт 404. Rule ограничен RulesList и Store; Achievement — Salesman.
+Обычный пользователь видит group_id только из своих групп. Пользователь без групп получает пустые списки с total=0. Admin видит все группы. Проверены SELECT, JOIN, mapped aliases, selectinload/joinedload/lazyload, get/identity map, refresh истёкших колонок и ORM-агрегаты. Чужой ID даёт 404. Доступ к Rule определяется группой RulesList, а к Achievement — группой Salesman.
 
-`GET /tags` предоставляет общий справочник авторизованным пользователям. `POST /tags` создаёт тег отдельно по запросу администратора. При назначении тегов к объекту API проверяет доступ к объекту и создаёт недостающие теги в той же транзакции, что и связи. `/import` и `ImportSource` доступны только администраторам. Обычный пользователь при `PUT` продажи может сохранить текущий `import_source_id` или сбросить его в `null`.
+При назначении тегов API проверяет доступ к объекту и создаёт недостающие теги в той же транзакции, что и связи. `GET /{resource}/{id}/tags` возвращает теги доступного объекта. `/import` и `ImportSource` доступны только администраторам. Обычный пользователь при `PUT` продажи может сохранить текущий `import_source_id` или сбросить его в `null`.
 
 Запись проверяет исходную запись из БД под блокировкой, новый group_id и участвующие связанные объекты. Пользователь с A+B может связывать доступные объекты A и B. Недоступный/неизвестный ID отклоняет транзакцию целиком. Для полной замены защищённой коллекции сервис вызывает require_full_collection до мутаций: скрытые старые связи запрещают незаметную частичную замену. before_flush проверяет добавленные и удалённые объекты. Это применяется и к тегам, задачам, Rules и Achievements.
 
@@ -182,7 +182,7 @@ current_user по sub находит пользователя с актуаль�
 
 - Raw SQL, Core SQL, bulk INSERT/UPDATE/DELETE, legacy bulk mappings и прямой session.connection() в scoped-сессиях запрещены, включая admin. Сессия без контекста отклоняет операции. Query/header/body не включают system mode; контекст живой сессии сменить нельзя.
 - Для EXISTS по отношениям используется `scoped_any(session, Model.relationship, criterion)`: naked relationship.any(), Core-подзапросы и raw-фрагменты консервативно запрещены. Criterion использует mapped-поля целевого типа; of_type(alias) в helper не поддержан. Обычные aliases в SELECT/JOIN поддержаны. Новый сложный запрос требует отдельной проверенной функции и security-тестов.
-- Полная замена защищённой коллекции требует require_full_collection до мутаций, поскольку ORM загружает только видимую часть. Это сделано для selector/stores, sale/stores, store/rules. Одного присваивания отфильтрованной коллекции для такой семантики недостаточно.
+- Полная замена защищённой коллекции требует require_full_collection до мутаций, поскольку ORM загружает только видимую часть. Это сделано для selector/stores и sale/stores. При удалении списка правил проверяется доступ ко всем связанным магазинам, поскольку PostgreSQL сбрасывает их `rules_list_id`.
 - Явный `Database.system_session()` не фильтруется. Он используется доверенным auth/admin/bootstrap кодом. Raw/Core/bulk внутри требуют ручной проверки прав и границ данных. HTTP-клиент системную сессию получить не может; workers пока нет.
 - Созданные отдельно Engine/Connection, обычный AsyncSession/Session, прямой драйвер и SQL в БД **не защищены** механизмом. Не создавайте их в routes/logic. DB credentials дают прямой доступ владельцу. Это не sandbox против произвольного Python-кода: приватные токены обхода и внутренние ORM-атрибуты доступны доверенному коду процесса.
 - Уже прочитанные Python-атрибуты или выданный ответ нельзя стереть последующим отзывом прав. Не переносите ORM-сущности между запросами. Активная транзакция заканчивается под блокировками; новый flush со старым контекстом отклоняется.
@@ -228,7 +228,9 @@ tests/                    # изолированные PostgreSQL-тесты
 
 ## БД и API
 
-Сохранены groups/users (M:N), stores/selectors (M:N), product→sales (1:N), sale/stores (M:N), nullable selector у Product/Salesman, Store→RulesList→Rule, Salesman→Achievement, ImportSource→Sale. Теги и задачи связаны M:N с Product/Sale/Store/Salesman. Прямых Product→Store и Store↔Salesman нет. Все даты timestamptz; статусы задач: created/failed/successful. Составные PK связей защищают от дублей. Всего 25 таблиц: 13 предметных, 11 association, demo_seed_runs.
+Связи включают groups/users (M:N), stores/selectors (M:N), product→sales (1:N), sale/stores (M:N), nullable selector у Product/Salesman, Salesman→Achievement и ImportSource→Sale. Один `RulesList` может быть назначен нескольким магазинам. `stores.rules_list_id` допускает `NULL`. При удалении списка PostgreSQL удаляет его правила каскадно и отвязывает магазины. Теги и задачи связаны M:N с Product/Sale/Store/Salesman. Прямых Product→Store и Store↔Salesman нет. Все даты имеют тип `timestamptz`. У задач три статуса — `created`, `failed`, `successful`. Составные PK связей защищают от дублей. В схеме 25 таблиц, включая 13 предметных, 11 таблиц связей и `demo_seed_runs`.
+
+Для существующей БД выполните перенос одной транзакцией во внешнем Alembic-проекте между остановкой старого API и запуском нового. Скрипт присваивает существующим спискам случайные имена. Если у магазина несколько списков одной группы, он связывается со списком с наименьшим ID. Туда переносятся правила с сохранением ID, остальные записи списков сохраняются пустыми. Если списки принадлежат разным группам, миграция останавливается для ручного выбора группы. Для новой БД достаточно команды `scripts.create_schema`. [SQL переноса списков правил](sql/rules_lists_upgrade.sql)
 
 Поля `tags.name`, `stores.address`, `users.name`, `groups.name`, `salesmen.name` и `store_selectors.name` уникальны во всей соответствующей таблице, включая записи из разных групп. Сравнение учитывает регистр. При конфликте создания или обновления через API возвращается `409`. [SQL для внешнего Alembic](sql/catalog_uniqueness.sql)
 
@@ -236,12 +238,14 @@ tests/                    # изолированные PostgreSQL-тесты
 | --- | --- |
 | GET, POST | /stores, /stores/selector, /products, /sales, /salesmen |
 | GET, PUT | /stores/{id}, /stores/selector/{id}, /products/{id}, /sales/{id}, /salesmen/{id} |
-| GET, POST | /tags (POST admin) |
-| GET, POST, PUT | /{resource}/{id}/tags |
+| GET, PUT | /{resource}/{id}/tags |
 | GET, POST | /{resource}/tasks |
 | GET | /{resource}/tasks/{id} |
 | GET | /notifications/stream (Bearer SSE) |
-| GET, POST, PUT | /stores/{id}/rules |
+| GET, POST | /rules-lists |
+| GET, DELETE | /rules-lists/{id} |
+| POST | /rules-lists/{id}/rules |
+| DELETE | /rules-lists/{id}/rules/{rule_id} |
 | GET, PUT | /sales/{id}/stores |
 | POST | /sales/{id}/stores/{store_id} |
 | GET, POST | /salesmen/{id}/achievements |
@@ -263,13 +267,13 @@ resource — stores/products/sales/salesmen. Контракты полность
 
 Sales поддерживает включительные dt_from/dt_to; даты требуют timezone. Несколько магазинов не дублируют Sale/total.
 
-POST/PUT Store: address/group_id; Selector: name/group_id/stores[]; Product/Salesman: name/group_id/nullable store_selector_id; Sale: dt/group_id/product_id/nullable import_source_id/stores[]. PUT требует скалярные поля, пропуск nullable сбрасывает null, пропуск Sale.stores даёт []; Selector.stores обязателен. Дубли ID сворачиваются, неизвестный/чужой ID — 404, недоступная новая группа — 403, неверное тело — 422, конфликт — 409.
+POST/PUT Store принимают `address`, `group_id` и необязательный `rules_list_id`. При PUT пропуск `rules_list_id` сохраняет назначение, явный `null` отвязывает список. Чтение магазинов возвращает `rules_list_id` только для доступного списка. Selector принимает `name`, `group_id`, `stores[]`. Product/Salesman принимают `name`, `group_id` и nullable `store_selector_id`. Sale принимает `dt`, `group_id`, `product_id`, nullable `import_source_id` и `stores[]`. PUT требует обязательные поля, пропуск `store_selector_id` или `import_source_id` сбрасывает `null`, пропуск `Sale.stores` даёт `[]`, `Selector.stores` обязателен. Дубли ID сворачиваются, неизвестный/чужой ID — 404, недоступная новая группа — 403, неверное тело — 422, конфликт — 409.
 
-`POST /{resource}/{id}/tags` принимает `{"name":"VIP"}` и назначает тег по имени. Повторное назначение сохраняет одну связь. `PUT /{resource}/{id}/tags` принимает `{"tags":["VIP","Срочно"]}` и полностью заменяет набор. `{"tags":[]}` снимает все теги с объекта. Оба запроса создают недостающие теги и возвращают текущий список с `id` и `name`. `PUT /sales/{id}/stores` принимает `{"stores":[1,2]}` с ID магазинов. Пустой список магазинов очищает связи продажи.
+`PUT /{resource}/{id}/tags` принимает `{"tags":["VIP","Срочно"]}` и полностью заменяет набор тегов объекта. Запрос создаёт недостающие теги, сохраняет связи и удаляет теги, у которых больше нет связей с магазинами, товарами, продажами или продавцами. Все изменения выполняются одной транзакцией. Ответ содержит текущий список с `id` и `name`. Пустой список `{"tags":[]}` снимает все теги с объекта. `PUT /sales/{id}/stores` принимает `{"stores":[1,2]}` с ID магазинов. Пустой список магазинов очищает связи продажи.
 
 Task POST: {"store_id":1,"type":"run"} либо product_id/sale_id/salesman_id. Для Store type default run; Task получает group_id родителя, status=created и UTC-время. Task и связь сохраняются атомарно, затем публикуется сообщение. Поддержан только run; другой type даёт 422 до создания записи. created_by_user_id назначается из авторизации, клиентское поле запрещено. Achievement POST принимает description.
 
-Rules GET возвращает lists[{id,group_id,rules:[string]}]. POST создаёт один список {"rules":["Check stock"]} в группе магазина. PUT заменяет агрегат {"lists":[{"id":10,"rules":["Replacement"]},{"rules":["New"]}]}; указанный ID сохраняется, отсутствующие списки удаляются, без ID создаются новые; lists=[] очищает. Проверки выполняются до изменений, замена атомарна.
+`POST /rules-lists` создаёт список по `{"name":"Inventory","group_id":1}`. `GET /rules-lists` возвращает доступные списки с полями `id`, `name`, `group_id`. `GET /rules-lists/{id}` дополнительно возвращает `rules` с полями `id` и `rule`. Чтобы добавить правило, передайте `{"rule":"Check stock"}` в `POST /rules-lists/{id}/rules`. Операции DELETE возвращают `204`.
 
 ## CSV ImportWorker — этап 5
 

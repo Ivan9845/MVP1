@@ -3,11 +3,11 @@
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.db.access import require_full_collection
-from app.db.models import Group, Store, StoreSelector
-from app.db.queries import commit, text_filter
+from app.db.models import Group, RulesList, Store, StoreSelector
+from app.db.queries import commit, require, text_filter
 from app.logic.errors import NotFound
 from app.validate.stores import (
     SelectorCreate,
@@ -16,8 +16,8 @@ from app.validate.stores import (
     SelectorUpdate,
     StoreCreate,
     StorePage,
-    StoreRead,
     StoreUpdate,
+    StoreWithRulesRead,
 )
 
 
@@ -62,13 +62,14 @@ async def list_stores(
         await session.scalars(
             select(Store)
             .where(*filters)
+            .options(joinedload(Store.rules_list))
             .order_by(Store.id)
             .offset((page_number - 1) * page_size)
             .limit(page_size)
         )
     ).all()
     return StorePage(
-        items=[StoreRead.model_validate(store) for store in stores],
+        items=[StoreWithRulesRead.from_store(store) for store in stores],
         page_number=page_number,
         page_size=page_size,
         total=total,
@@ -76,30 +77,39 @@ async def list_stores(
 
 
 # Находит доступный магазин по ID или сообщает об отсутствии.
-async def get_store(session: AsyncSession, store_id: int) -> Store:
-    store = await session.scalar(select(Store).where(Store.id == store_id))
+async def get_store(session: AsyncSession, store_id: int) -> StoreWithRulesRead:
+    store = await session.scalar(
+        select(Store)
+        .where(Store.id == store_id)
+        .options(joinedload(Store.rules_list))
+        .execution_options(populate_existing=True)
+    )
     if store is None:
         raise NotFound("Store not found")
-    return store
+    return StoreWithRulesRead.from_store(store)
 
 
 # Проверяет группу, создаёт магазин и сохраняет его в БД.
-async def create_store(session: AsyncSession, data: StoreCreate) -> Store:
+async def create_store(session: AsyncSession, data: StoreCreate) -> StoreWithRulesRead:
     await _require_group(session, data.group_id)
-    store = Store(address=data.address, group_id=data.group_id)
+    store = Store(address=data.address, group_id=data.group_id, rules_list_id=data.rules_list_id)
     session.add(store)
     await commit(session)
-    return store
+    return await get_store(session, store.id)
 
 
-# Изменяет адрес и группу существующего доступного магазина.
-async def update_store(session: AsyncSession, store_id: int, data: StoreUpdate) -> Store:
-    store = await get_store(session, store_id)
+# Изменяет адрес, группу и назначенный список правил доступного магазина.
+async def update_store(session: AsyncSession, store_id: int, data: StoreUpdate) -> StoreWithRulesRead:
+    if data.rules_list_id is not None:
+        await require(session, RulesList, data.rules_list_id, for_update=True)
+    store = await require(session, Store, store_id, for_update=True)
     await _require_group(session, data.group_id)
     store.address = data.address
     store.group_id = data.group_id
+    if "rules_list_id" in data.model_fields_set:
+        store.rules_list_id = data.rules_list_id
     await commit(session)
-    return store
+    return await get_store(session, store.id)
 
 
 # Возвращает страницу подборок магазинов с фильтрами и общим количеством.

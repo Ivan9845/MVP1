@@ -37,11 +37,14 @@ class Store(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     address: Mapped[str] = mapped_column(String(1024), nullable=False)
     group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False, index=True)
+    rules_list_id: Mapped[int | None] = mapped_column(
+        ForeignKey("rules_lists.id", ondelete="SET NULL"), index=True
+    )
     group: Mapped[Group] = relationship(lazy="raise")
     sales: Mapped[list[Sale]] = relationship(
         secondary="sales_stores", back_populates="stores", lazy="raise", passive_deletes=True
     )
-    rules_lists: Mapped[list[RulesList]] = relationship(back_populates="store", lazy="raise")
+    rules_list: Mapped[RulesList | None] = relationship(back_populates="stores", lazy="raise")
     tags: Mapped[list[Tag]] = relationship(
         secondary="stores_tags", back_populates="stores", lazy="raise", passive_deletes=True
     )

@@ -5,7 +5,7 @@ Full collection replacement uses a narrow checked-ID read below because filtered
 relationships cannot reveal whether they contain inaccessible existing members.
 """
 
-from sqlalchemy import and_, event, false, inspect, select, true
+from sqlalchemy import and_, delete, event, false, inspect, select, text, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, with_loader_criteria
 from sqlalchemy.orm.attributes import NO_VALUE, QueryableAttribute
@@ -29,6 +29,7 @@ from app.db.models import (
     Tag,
     Task,
     User,
+    associations,
 )
 
 PROTECTED_MODELS = (Store, StoreSelector, Product, Sale, Salesman, RulesList, Task)
@@ -36,6 +37,21 @@ _LINK_READ = object()
 _SCOPED_EXISTS = object()
 _SYSTEM_TOKEN = object()
 _INSERT_TAG_NAMES = object()
+_LOCK_TAG_CATALOG = object()
+
+_TAG_LINKS = (
+    associations.stores_tags,
+    associations.products_tags,
+    associations.sales_tags,
+    associations.salesmen_tags,
+)
+_DELETE_UNUSED_TAGS = (
+    delete(Tag)
+    .where(
+        *(~select(table.c.tag_id).where(table.c.tag_id == Tag.id).exists() for table in _TAG_LINKS)
+    )
+    .execution_options(synchronize_session=False)
+)
 
 
 class ScopedSession(Session):
@@ -124,9 +140,7 @@ def visible_clause(session, model):
     if model is Achievement:
         return Achievement.salesman.has(Salesman.group_id.in_(groups))
     if model is Rule:
-        return Rule.rules_list.has(
-            and_(RulesList.group_id.in_(groups), RulesList.store.has(Store.group_id.in_(groups)))
-        )
+        return Rule.rules_list.has(RulesList.group_id.in_(groups))
     return true()
 
 
@@ -240,6 +254,11 @@ def filter_reads(state):
         if not state.is_insert or state.bind_mapper is None or state.bind_mapper.class_ is not Tag:
             raise PermissionDenied("This operation only inserts tag names")
         return
+    if (
+        isinstance(state.statement, TextClause)
+        and state.execution_options.get("_lock_tag_catalog") is _LOCK_TAG_CATALOG
+    ) or state.statement is _DELETE_UNUSED_TAGS:
+        return
     _check_statement(state)
     if context.is_admin:
         return
@@ -287,7 +306,7 @@ def _check_cached(session, value):
 
 
 # Проверяет, что заменяемая коллекция не содержит скрытых связанных записей.
-def _full_collection(session, parent, name):
+def _full_collection(session, parent, name, *, lock=False):
     context, system = _scope(session)
     if system or context.is_admin or inspect(parent).pending:
         return
@@ -304,6 +323,8 @@ def _full_collection(session, parent, name):
         statement = select(target.__table__.c.id).where(
             child_column == getattr(parent, parent_column.key)
         )
+    if lock:
+        statement = statement.with_for_update()
     # This bypass can only return link IDs, after the parent was checked below.
     parent_model = type(parent)
     if session.scalar(select(parent_model.id).where(parent_model.id == parent.id)) is None:
@@ -354,11 +375,7 @@ def _check_persistent(session, value):
         # database row before any UPDATE/DELETE, including group transfers.
         statement = select(model.id).where(model.id == value.id)
         if model is Rule:
-            statement = (
-                statement.join(Rule.rules_list)
-                .join(RulesList.store)
-                .with_for_update(of=(Rule, RulesList, Store))
-            )
+            statement = statement.join(Rule.rules_list).with_for_update(of=(Rule, RulesList))
         elif model is Achievement:
             statement = statement.join(Achievement.salesman).with_for_update(
                 of=(Achievement, Salesman)
@@ -386,6 +403,25 @@ async def insert_tag_names(session, parent, names: set[str]) -> None:
         .execution_options(_insert_tag_names=_INSERT_TAG_NAMES)
     )
     await session.execute(statement)
+
+
+# Сериализует изменение связей и очистку тегов, сохраняя возможность чтения.
+async def lock_tag_catalog(session) -> None:
+    bind = session.get_bind()
+    preparer = bind.dialect.identifier_preparer
+    names = [
+        preparer.format_table(table, use_schema=False) for table in (Tag.__table__, *_TAG_LINKS)
+    ]
+    schema_map = bind.get_execution_options().get("schema_translate_map") or {}
+    if schema := schema_map.get(None):
+        names = [f"{preparer.quote_schema(schema)}.{name}" for name in names]
+    statement = text(f"LOCK TABLE {', '.join(names)} IN SHARE ROW EXCLUSIVE MODE")
+    await session.execute(statement.execution_options(_lock_tag_catalog=_LOCK_TAG_CATALOG))
+
+
+# Удаляет теги, на которые больше не ссылается ни один объект.
+async def delete_unused_tags(session) -> None:
+    await session.execute(_DELETE_UNUSED_TAGS)
 
 
 # Перечитывает права перед записью и отклоняет устаревший контекст пользователя.
@@ -423,9 +459,22 @@ def _parent(session, value, relation_name, parent_model, fk_name, *, optional=Fa
             return
         raise NotFound(f"{parent_model.__name__} not found")
     _check_cached(session, parent)
-    if parent_model is RulesList and parent.store_id is not None:
-        if session.get(Store, parent.store_id, with_for_update={"read": True}) is None:
-            raise NotFound("Store not found")
+
+
+# Проверяет и блокирует новый список до блокировки магазина.
+def _lock_store_rules_list(session, store):
+    history = inspect(store).attrs.rules_list.history
+    if history.added:
+        parent = history.added[0]
+        if parent is None or not inspect(parent).persistent:
+            return
+        list_id = parent.id
+    else:
+        list_id = store.rules_list_id
+    if list_id is not None:
+        statement = select(RulesList.id).where(RulesList.id == list_id).with_for_update(read=True)
+        if session.scalar(statement) is None:
+            raise NotFound("RulesList not found")
 
 
 # Проверяет группу, родителей и изменённые связи перед сохранением ORM-объектов.
@@ -441,6 +490,10 @@ def filter_writes(session, flush_context, instances):
     ):
         state = inspect(value)
         if isinstance(value, PROTECTED_MODELS):
+            store_link_changed = isinstance(value, Store) and (
+                state.attrs.rules_list.history.has_changes()
+                or state.attrs.rules_list_id.history.has_changes()
+            )
             if isinstance(value, Task):
                 if value in session.new and (
                     value.created_by_user_id != context.user_id
@@ -467,8 +520,20 @@ def filter_writes(session, flush_context, instances):
                     raise PermissionDenied("Task execution state is managed by the task subsystem")
             if not context.is_admin and value.group_id not in context.group_ids:
                 raise PermissionDenied("The requested group is not accessible")
+            if store_link_changed and value not in session.deleted:
+                _lock_store_rules_list(session, value)
             if not context.is_admin:
                 _check_persistent(session, value)
+                if store_link_changed and state.persistent:
+                    old_list_id = session.scalar(
+                        select(Store.rules_list_id).where(Store.id == value.id)
+                    )
+                    if old_list_id is not None and session.scalar(
+                        select(RulesList.id).where(RulesList.id == old_list_id)
+                    ) is None:
+                        raise NotFound("RulesList not found")
+                if isinstance(value, RulesList) and value in session.deleted:
+                    _full_collection(session, value, "stores", lock=True)
         elif isinstance(value, (Rule, Achievement)):
             if not context.is_admin:
                 _check_persistent(session, value)
@@ -511,13 +576,13 @@ def filter_writes(session, flush_context, instances):
                 source_history = state.attrs.import_source_id.history
                 if source_history.has_changes() and value.import_source_id is not None:
                     raise PermissionDenied("Only administrators may assign an import source")
-        elif isinstance(value, RulesList):
-            _parent(session, value, "store", Store, "store_id")
         elif isinstance(value, Rule):
             _parent(session, value, "rules_list", RulesList, "rules_list_id")
         elif isinstance(value, Achievement):
             _parent(session, value, "salesman", Salesman, "salesman_id")
         for relationship in state.mapper.relationships:
+            if isinstance(value, Store) and relationship.key == "rules_list":
+                continue  # Both ends of this link are checked above.
             history = state.attrs[relationship.key].history
             for related in (*history.added, *history.deleted):
                 if related is None:

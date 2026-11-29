@@ -19,6 +19,7 @@ from app.routes.notifications.root import router as notifications_router
 from app.routes.products.root import router as products_router
 from app.routes.products.tags import router as product_tags_router
 from app.routes.products.tasks import router as product_tasks_router
+from app.routes.rules_lists import router as rules_lists_router
 from app.routes.sales.links import router as sale_links_router
 from app.routes.sales.root import router as sales_router
 from app.routes.sales.tags import router as sale_tags_router
@@ -28,11 +29,9 @@ from app.routes.salesmen.root import router as salesmen_router
 from app.routes.salesmen.tags import router as salesman_tags_router
 from app.routes.salesmen.tasks import router as salesman_tasks_router
 from app.routes.stores.root import router as stores_router
-from app.routes.stores.rules import router as store_rules_router
 from app.routes.stores.selector import router as selectors_router
 from app.routes.stores.tags import router as store_tags_router
 from app.routes.stores.tasks import router as store_tasks_router
-from app.routes.tags.root import router as tags_router
 from app.subscribers.task_results import register_results
 from app.tasks.create import PublishUnavailable, TaskDispatcher
 
@@ -140,7 +139,7 @@ def create_app(
     for router in (
         store_tags_router,
         store_tasks_router,
-        store_rules_router,
+        rules_lists_router,
         product_tags_router,
         product_tasks_router,
         sale_tags_router,
@@ -152,7 +151,6 @@ def create_app(
         products_router,
         sales_router,
         salesmen_router,
-        tags_router,
         import_sources_router,
     ):
         application.include_router(router)

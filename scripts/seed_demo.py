@@ -160,10 +160,12 @@ async def _seed_base(database: Database, *, seed: int, environment: str, passwor
             )
         session.add_all(sales)
         await session.flush()
-        lists = [
-            RulesList(store_id=store.id, group_id=store.group_id, rules=[])
-            for store in rng.sample(stores, 30)
-        ]
+        lists = []
+        for store in rng.sample(stores, 30):
+            store.rules_list = RulesList(
+                name=f"Rules for {store.address}", group_id=store.group_id, rules=[]
+            )
+            lists.append(store.rules_list)
         for i in range(100):
             lists[i % 30].rules.append(
                 Rule(
@@ -300,6 +302,11 @@ async def _seed_access_demo(database, seed, password, admin_password, admin_name
         for i, group in enumerate(groups):
             label = chr(65 + i)
             store = Store(address=f"Store {label}", group_id=group.id, tags=[tag], tasks=[])
+            store.rules_list = RulesList(
+                name=f"Rules for store {label}",
+                group_id=group.id,
+                rules=[Rule(rule=f"Check store {label} inventory")],
+            )
             session.add(store)
             await session.flush()
             selector = StoreSelector(name=f"Selector {label}", group_id=group.id, stores=[store])
@@ -319,17 +326,7 @@ async def _seed_access_demo(database, seed, password, admin_password, admin_name
                 tags=[tag],
                 tasks=[],
             )
-            session.add_all(
-                [
-                    product,
-                    salesman,
-                    RulesList(
-                        store_id=store.id,
-                        group_id=group.id,
-                        rules=[Rule(rule=f"Check store {label} inventory")],
-                    ),
-                ]
-            )
+            session.add_all([product, salesman])
             await session.flush()
             sale = Sale(
                 dt=datetime(2026, 10, i + 1, tzinfo=UTC),

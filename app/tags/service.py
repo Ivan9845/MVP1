@@ -1,54 +1,14 @@
-# Управляет общим справочником тегов и их назначением доступным предметным объектам.
-from sqlalchemy import func, select
+# Читает и обновляет теги доступных предметных объектов.
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.auth.permissions import require_admin
-from app.db.access import insert_tag_names, session_context
-from app.db.errors import NotFound
+from app.db.access import delete_unused_tags, insert_tag_names, lock_tag_catalog
+from app.db.errors import Conflict, NotFound
 from app.db.models import Product, Sale, Salesman, Store, Tag
-from app.db.queries import commit, text_filter
-from app.validate.tags import TagCreate, TagPage, TagRead
 
 _MODELS = {"stores": Store, "products": Product, "sales": Sale, "salesmen": Salesman}
-
-
-# Возвращает страницу общего справочника тегов с фильтрами.
-async def list_tags(
-    session: AsyncSession, *, page_number: int, page_size: int, filter_ids=None, filter_names=None
-):
-    filters = []
-    if filter_ids is not None:
-        filters.append(Tag.id.in_(filter_ids))
-    if filter_names is not None:
-        filters.append(text_filter(Tag.name, filter_names))
-    total = await session.scalar(select(func.count()).select_from(Tag).where(*filters))
-    rows = (
-        await session.scalars(
-            select(Tag)
-            .where(*filters)
-            .order_by(Tag.id)
-            .offset((page_number - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
-    return TagPage(
-        items=[TagRead.model_validate(row) for row in rows],
-        page_number=page_number,
-        page_size=page_size,
-        total=total,
-    )
-
-
-# Создаёт тег в общем справочнике после проверки административных прав.
-async def create_tag(session: AsyncSession, data: TagCreate):
-    context = session_context(session)
-    if context is not None:
-        require_admin(context)
-    item = Tag(name=data.name)
-    session.add(item)
-    await commit(session)
-    return item
 
 
 # Загружает доступную запись с тегами и блокирует её перед изменением связей.
@@ -87,20 +47,17 @@ async def get_tags(session: AsyncSession, resource: str, id: int):
     return sorted(item.tags, key=lambda tag: tag.id)
 
 
-# Полностью заменяет теги доступной записи одной транзакцией.
+# Заменяет теги доступной записи и удаляет неиспользуемые теги одной транзакцией.
 async def replace_tags(session: AsyncSession, resource: str, id: int, names: list[str]):
     item = await _get_tag_target(session, resource, id, for_update=True)
-    tags = await _resolve_tags(session, item, names)
-    item.tags = tags
-    await commit(session)
+    try:
+        await lock_tag_catalog(session)
+        tags = await _resolve_tags(session, item, names)
+        item.tags = tags
+        await session.flush()
+        await delete_unused_tags(session)
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise Conflict("The operation conflicts with an existing record or relationship") from exc
     return tags
-
-
-# Назначает тег по имени без дублирования связи.
-async def add_tag(session: AsyncSession, resource: str, id: int, name: str):
-    item = await _get_tag_target(session, resource, id, for_update=True)
-    (tag,) = await _resolve_tags(session, item, [name])
-    if tag not in item.tags:
-        item.tags.append(tag)
-    await commit(session)
-    return sorted(item.tags, key=lambda tag: tag.id)

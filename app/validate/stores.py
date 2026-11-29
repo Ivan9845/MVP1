@@ -17,6 +17,7 @@ class StoreCreate(BaseModel):
 
     address: Address
     group_id: PositiveId
+    rules_list_id: PositiveId | None = None
 
 
 class StoreUpdate(BaseModel):
@@ -24,6 +25,7 @@ class StoreUpdate(BaseModel):
 
     address: Address
     group_id: PositiveId
+    rules_list_id: PositiveId | None = None
 
 
 class StoreRead(BaseModel):
@@ -32,6 +34,19 @@ class StoreRead(BaseModel):
     id: int
     address: str
     group_id: int
+
+
+class StoreWithRulesRead(StoreRead):
+    rules_list_id: int | None
+
+    @classmethod
+    def from_store(cls, store):
+        return cls(
+            id=store.id,
+            address=store.address,
+            group_id=store.group_id,
+            rules_list_id=store.rules_list.id if store.rules_list is not None else None,
+        )
 
 
 class SelectorCreate(BaseModel):
@@ -68,7 +83,7 @@ class SelectorRead(BaseModel):
 
 
 class StorePage(BaseModel):
-    items: list[StoreRead]
+    items: list[StoreWithRulesRead]
     page_number: int
     page_size: int
     total: int

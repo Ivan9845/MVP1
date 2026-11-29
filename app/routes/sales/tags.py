@@ -5,7 +5,7 @@ from fastapi import APIRouter, Path
 
 from app.routes import SessionDep
 from app.tags import service
-from app.validate.tags import TagCreate, TagRead, TagsReplace
+from app.validate.tags import TagRead, TagsReplace
 
 router = APIRouter(prefix="/sales", tags=["sales tags"])
 
@@ -20,9 +20,3 @@ async def get_tags(id: Annotated[int, Path(gt=0)], session: SessionDep):
 @router.put("/{id}/tags", response_model=list[TagRead])
 async def replace_tags(id: Annotated[int, Path(gt=0)], data: TagsReplace, session: SessionDep):
     return await service.replace_tags(session, "sales", id, data.tags)
-
-
-# Назначает доступной записи тег по имени без дублирования связи.
-@router.post("/{id}/tags", response_model=list[TagRead])
-async def add_tag(id: Annotated[int, Path(gt=0)], data: TagCreate, session: SessionDep):
-    return await service.add_tag(session, "sales", id, data.name)

@@ -1,31 +1,32 @@
-# Задаёт схемы списков правил магазина и полной замены их агрегата.
-from pydantic import BaseModel
+# Задаёт схемы запросов и ответов для списков правил и их строк.
+from pydantic import BaseModel, ConfigDict
 
 from app.validate.common import Body, Id, Text
 
 
 class RulesListCreate(Body):
-    rules: list[Text]
+    name: Text
+    group_id: Id
 
 
-class RulesListInput(RulesListCreate):
-    id: Id | None = None
+class RuleCreate(Body):
+    rule: Text
 
 
-class RulesReplace(Body):
-    lists: list[RulesListInput]
+class RuleRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
 
-
-class RulesListRead(BaseModel):
     id: int
+    rule: str
+
+
+class RulesListSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
     group_id: int
-    rules: list[str]
-
-    # Преобразует список правил ORM в ответ API с упорядоченными строками правил.
-    @classmethod
-    def from_list(cls, item):
-        return cls(id=item.id, group_id=item.group_id, rules=[rule.rule for rule in item.rules])
 
 
-class RulesRead(BaseModel):
-    lists: list[RulesListRead]
+class RulesListRead(RulesListSummary):
+    rules: list[RuleRead]

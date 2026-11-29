@@ -15,6 +15,7 @@ from app.db.models import (
     ImportSource,
     Product,
     Rule,
+    RulesList,
     Sale,
     Salesman,
     Store,
@@ -73,8 +74,8 @@ async def test_nested_writes_and_cached_children_cannot_bypass_parents(
 ):
     assert (
         await raw_client.post(
-            f"/stores/{security_data[Store][1]}/rules",
-            json={"rules": ["Forbidden"]},
+            f"/rules-lists/{security_data[RulesList][1]}/rules",
+            json={"rule": "Forbidden"},
             headers=auth_headers(),
         )
     ).status_code == 404
@@ -86,11 +87,7 @@ async def test_nested_writes_and_cached_children_cannot_bypass_parents(
         )
     ).status_code == 404
     for model, fk, parent_id in (
-        (
-            Rule,
-            "rules_list_id",
-            security_data[Rule.__mapper__.relationships["rules_list"].mapper.class_][1],
-        ),
+        (Rule, "rules_list_id", security_data[RulesList][1]),
         (Achievement, "salesman_id", security_data[Salesman][1]),
     ):
         async with db.session(context(auth_users, "user_a")) as session:
@@ -108,6 +105,50 @@ async def test_nested_writes_and_cached_children_cannot_bypass_parents(
             session.add(value)
             with pytest.raises(NotFound):
                 await session.get(model, value.id)
+
+
+# Проверяет доступ к обеим сторонам связи магазина со списком и при каскадной отвязке.
+async def test_store_rules_link_checks_both_groups(raw_client, auth_headers, auth_users, security_data):
+    group_a, group_b, _ = auth_users["groups"]
+    own_list, foreign_list, _ = security_data[RulesList]
+    store_path = f"/stores/{security_data[Store][0]}"
+    data = {"address": "Updated own store", "group_id": group_a}
+    link = {**data, "rules_list_id": foreign_list}
+    headers_a = auth_headers("user_a")
+    headers_b = auth_headers("user_b")
+    headers_ab = auth_headers("user_ab")
+
+    denied = await raw_client.post(
+        "/rules-lists", json={"name": "Forbidden", "group_id": group_b}, headers=headers_a
+    )
+    assert denied.status_code == 403, denied.text
+    assert (await raw_client.post("/stores", json=link, headers=headers_a)).status_code == 404
+    assert (await raw_client.put(store_path, json=link, headers=headers_a)).status_code == 404
+    assert (await raw_client.get(store_path, headers=headers_a)).json()["rules_list_id"] == own_list
+    shared = await raw_client.put(store_path, json=link, headers=headers_ab)
+    assert shared.status_code == 200, shared.text
+    assert shared.json()["rules_list_id"] == foreign_list
+    assert (await raw_client.get(store_path, headers=headers_a)).json()["rules_list_id"] is None
+    assert (await raw_client.get("/stores", headers=headers_a)).json()["items"][0][
+        "rules_list_id"
+    ] is None
+    unchanged = await raw_client.put(store_path, json=data, headers=headers_a)
+    assert unchanged.status_code == 200, unchanged.text
+    for replacement in (None, own_list, foreign_list):
+        denied = await raw_client.put(
+            store_path, json={**data, "rules_list_id": replacement}, headers=headers_a
+        )
+        assert denied.status_code == 404, denied.text
+
+    list_path = f"/rules-lists/{foreign_list}"
+    assert (await raw_client.get(list_path, headers=headers_b)).status_code == 200
+    added = await raw_client.post(f"{list_path}/rules", json={"rule": "New rule"}, headers=headers_b)
+    assert added.status_code == 201, added.text
+    assert (await raw_client.delete(list_path, headers=headers_b)).status_code == 404
+    linked = await raw_client.get(store_path, headers=headers_ab)
+    assert linked.json()["rules_list_id"] == foreign_list
+    assert (await raw_client.delete(list_path, headers=headers_ab)).status_code == 204
+    assert (await raw_client.get(store_path, headers=headers_ab)).json()["rules_list_id"] is None
 
 
 # Проверяет доступ при разных загрузках связей и повторном использовании пула.

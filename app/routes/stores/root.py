@@ -5,7 +5,7 @@ from fastapi import APIRouter, Path, Query
 
 from app.logic import stores
 from app.routes import SessionDep
-from app.validate.stores import StoreCreate, StorePage, StoreRead, StoreUpdate
+from app.validate.stores import StoreCreate, StorePage, StoreUpdate, StoreWithRulesRead
 
 router = APIRouter(prefix="/stores", tags=["stores"])
 
@@ -35,18 +35,18 @@ async def list_stores(
 
 
 # Проверяет группу, создаёт магазин и сохраняет его в БД.
-@router.post("", response_model=StoreRead, status_code=201)
+@router.post("", response_model=StoreWithRulesRead, status_code=201)
 async def create_store(data: StoreCreate, session: SessionDep):
     return await stores.create_store(session, data)
 
 
 # Находит доступный магазин по ID или сообщает об отсутствии.
-@router.get("/{id}", response_model=StoreRead)
+@router.get("/{id}", response_model=StoreWithRulesRead)
 async def get_store(id: Annotated[int, Path(gt=0)], session: SessionDep):
     return await stores.get_store(session, id)
 
 
-# Изменяет адрес и группу существующего доступного магазина.
-@router.put("/{id}", response_model=StoreRead)
+# Изменяет адрес, группу и назначенный список правил доступного магазина.
+@router.put("/{id}", response_model=StoreWithRulesRead)
 async def update_store(id: Annotated[int, Path(gt=0)], data: StoreUpdate, session: SessionDep):
     return await stores.update_store(session, id, data)

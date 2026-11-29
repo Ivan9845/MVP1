@@ -58,17 +58,31 @@ CREATE INDEX ix_store_selectors_group_id ON store_selectors (group_id);
 
 CREATE UNIQUE INDEX uq_store_selectors_name ON store_selectors (name);
 
+CREATE TABLE rules_lists (
+	id SERIAL NOT NULL,
+	name TEXT NOT NULL,
+	group_id INTEGER NOT NULL,
+	PRIMARY KEY (id),
+	FOREIGN KEY(group_id) REFERENCES groups (id)
+);
+
+CREATE INDEX ix_rules_lists_group_id ON rules_lists (group_id);
+
 CREATE TABLE stores (
 	id SERIAL NOT NULL, 
 	address VARCHAR(1024) NOT NULL, 
 	group_id INTEGER NOT NULL, 
+	rules_list_id INTEGER,
 	PRIMARY KEY (id), 
-	FOREIGN KEY(group_id) REFERENCES groups (id)
+	FOREIGN KEY(group_id) REFERENCES groups (id),
+	FOREIGN KEY(rules_list_id) REFERENCES rules_lists (id) ON DELETE SET NULL
 );
 
 CREATE UNIQUE INDEX uq_stores_address ON stores (address);
 
 CREATE INDEX ix_stores_group_id ON stores (group_id);
+
+CREATE INDEX ix_stores_rules_list_id ON stores (rules_list_id);
 
 CREATE TABLE tasks (
 	id SERIAL NOT NULL, 
@@ -130,19 +144,6 @@ CREATE INDEX ix_products_group_id ON products (group_id);
 CREATE UNIQUE INDEX uq_products_name ON products (name);
 
 CREATE INDEX ix_products_store_selector_id ON products (store_selector_id);
-
-CREATE TABLE rules_lists (
-	id SERIAL NOT NULL, 
-	store_id INTEGER NOT NULL, 
-	group_id INTEGER NOT NULL, 
-	PRIMARY KEY (id), 
-	FOREIGN KEY(store_id) REFERENCES stores (id), 
-	FOREIGN KEY(group_id) REFERENCES groups (id)
-);
-
-CREATE INDEX ix_rules_lists_group_id ON rules_lists (group_id);
-
-CREATE INDEX ix_rules_lists_store_id ON rules_lists (store_id);
 
 CREATE TABLE salesmen (
 	id SERIAL NOT NULL, 

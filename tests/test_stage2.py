@@ -12,6 +12,7 @@ from app.db.models import (
     RulesList,
     Sale,
     Salesman,
+    Tag,
     Task,
     associations,
 )
@@ -178,23 +179,25 @@ async def test_sale_store_links_add_idempotently_and_replace_atomically(client, 
         )
 
 
-# Проверяет создание и повторное использование тегов по имени для каждого ресурса.
+# Проверяет замену набора тегов по имени для каждого ресурса.
 @pytest.mark.parametrize(
     "resource,key",
     [("stores", "store"), ("products", "product"), ("sales", "sale"), ("salesmen", "salesman")],
 )
-async def test_all_resource_tags_add_and_replace_by_name(client, domain, resource, key):
+async def test_all_resource_tags_replace_by_name(client, domain, db, resource, key):
     entity = domain["stores"][0] if key == "store" else domain[key]
     base = f"/{resource}/{entity}/tags"
     paths = (await client.get("/openapi.json")).json()["paths"]
     assert f"/{resource}/tags" not in paths
     assert f"/{resource}/{{id}}/tags/{{tag_id}}" not in paths
+    assert set(paths[f"/{resource}/{{id}}/tags"]) == {"get", "put"}
+    assert (await client.post(base, json={"name": "Removed operation"})).status_code == 405
 
-    added = await client.post(base, json={"name": "Priority"})
-    assert added.status_code == 200, added.text
-    (priority,) = added.json()
+    initial = await client.put(base, json={"tags": ["Priority"]})
+    assert initial.status_code == 200, initial.text
+    (priority,) = initial.json()
     assert isinstance(priority["id"], int) and priority["name"] == "Priority"
-    repeated = await client.post(base, json={"name": " Priority "})
+    repeated = await client.put(base, json={"tags": [" Priority "]})
     assert repeated.json() == [priority]
 
     replaced = await client.put(base, json={"tags": ["100% discount", "100% discount"]})
@@ -203,24 +206,22 @@ async def test_all_resource_tags_add_and_replace_by_name(client, domain, resourc
     assert isinstance(discount["id"], int) and discount["name"] == "100% discount"
     assert (await client.put(base, json={"tags": [discount["name"]]})).json() == [discount]
     for invalid_name in (discount["id"], "Invalid\x00name"):
-        assert (await client.post(base, json={"name": invalid_name})).status_code == 422
         invalid = await client.put(base, json={"tags": ["Must not create", invalid_name]})
         assert invalid.status_code == 422
     assert (await client.get(base)).json() == [discount]
-    search = await client.get("/tags", params={"filter_name[]": "%"})
-    assert search.json()["items"] == [discount]
+    async with db.system_session() as session:
+        assert list(await session.scalars(select(Tag.name))) == ["100% discount"]
     assert (await client.put(base, json={"tags": []})).json() == []
-    assert (await client.get("/tags")).json()["total"] == 2
+    async with db.system_session() as session:
+        assert list(await session.scalars(select(Tag.name))) == []
 
 
-# Проверяет конфликт имени тега в общем каталоге.
-async def test_tag_name_conflict(client):
-    payload = {"name": "Priority"}
-    created = await client.post("/tags", json=payload)
-    assert created.status_code == 201
-    duplicate = await client.post("/tags", json=payload)
-    assert duplicate.status_code == 409
-    assert (await client.get("/tags")).json()["items"] == [created.json()]
+# Проверяет отсутствие публичного маршрута общего каталога тегов.
+async def test_tag_catalog_route_is_absent(client):
+    paths = (await client.get("/openapi.json")).json()["paths"]
+    assert "/tags" not in paths
+    assert (await client.get("/tags")).status_code == 404
+    assert (await client.post("/tags", json={"name": "Priority"})).status_code == 404
 
 
 # Проверяет создание и чтение задач всех ресурсов, фильтры и сохранённый результат.
@@ -271,34 +272,30 @@ async def test_all_task_resources_create_filter_and_fetch(client, domain, resour
     assert page["items"] == [completed]
 
 
-# Проверяет атомарную замену правил и отказ для неверных ID списков.
-async def test_rules_aggregate_replacement_and_invalid_ids_are_atomic(client, domain, db):
-    base = f"/stores/{domain['stores'][0]}/rules"
-    a = await client.post(base, json={"rules": ["Check stock", "Verify price"]})
-    b = await client.post(base, json={"rules": ["Old rule"]})
-    assert a.status_code == b.status_code == 201
-    first_id = a.json()["id"]
-    response = await client.put(
-        base, json={"lists": [{"id": first_id, "rules": ["Replacement"]}, {"rules": ["New list"]}]}
-    )
-    assert response.status_code == 200, response.text
-    assert len(response.json()["lists"]) == 2
-    assert response.json()["lists"][0]["id"] == first_id
-    assert response.json()["lists"][0]["rules"] == ["Replacement"]
-    saved = response.json()
-    failed = await client.put(
-        base,
-        json={"lists": [{"id": first_id, "rules": ["Must not save"]}, {"id": 999999, "rules": []}]},
-    )
-    assert failed.status_code == 404
-    assert (await client.get(base)).json() == saved
-    duplicate = await client.put(
-        base, json={"lists": [{"id": first_id, "rules": []}, {"id": first_id, "rules": []}]}
-    )
-    assert duplicate.status_code == 422
-    assert (await client.put(base, json={"lists": []})).json() == {"lists": []}
+# Проверяет отдельные операции над списками, правилами и каскадное удаление в БД.
+async def test_rules_list_lifecycle_and_cascade(client, seeded, db, app):
+    data = {"name": "Inventory", "group_id": seeded["group_a"]}
+    assert (await client.post("/rules-lists", json={"group_id": data["group_id"]})).status_code == 422
+    created = await client.post("/rules-lists", json=data)
+    assert created.status_code == 201, created.text
+    saved = created.json()
+    assert saved == {"id": saved["id"], **data, "rules": []}
+    path = f"/rules-lists/{saved['id']}"
+    other = (await client.post("/rules-lists", json={**data, "name": "Other"})).json()
+    for text in ("Check stock", "Verify price"):
+        added = await client.post(f"{path}/rules", json={"rule": text})
+        assert added.status_code == 201, added.text
+    read = (await client.get(path)).json()
+    assert [item["rule"] for item in read["rules"]] == ["Check stock", "Verify price"]
+    rule_id = read["rules"][0]["id"]
+    assert (await client.delete(f"/rules-lists/{other['id']}/rules/{rule_id}")).status_code == 404
+    assert (await client.delete(f"{path}/rules/{rule_id}")).status_code == 204
+    assert (await client.get(path)).json()["rules"] == read["rules"][1:]
+    assert (await client.delete(path)).status_code == 204
+    assert (await client.get(path)).status_code == 404
+    assert "/stores/{id}/rules" not in app.openapi()["paths"]
     async with db.system_session() as session:
-        assert await session.scalar(select(func.count()).select_from(RulesList)) == 0
+        assert await session.get(RulesList, other["id"]) is not None
         assert await session.scalar(select(func.count()).select_from(Rule)) == 0
 
 
@@ -326,7 +323,6 @@ async def test_achievements_are_children_of_salesman(client, domain, db):
         "/products",
         "/sales",
         "/salesmen",
-        "/tags",
         "/import",
         "/stores/tasks",
     ],
@@ -390,17 +386,28 @@ async def test_upload_size_limit_rolls_back_entire_batch(client, app, seeded):
     assert not list(app.state.settings.upload_dir.iterdir())
 
 
-# Проверяет невозможность перенести чужой список правил через PUT другого магазина.
-async def test_rule_list_cannot_be_moved_from_another_store(client, seeded):
-    first = f"/stores/{seeded['stores'][0]}/rules"
-    second = f"/stores/{seeded['stores'][1]}/rules"
-    saved = (await client.post(first, json={"rules": ["Keep original"]})).json()
-    failed = await client.put(
-        second, json={"lists": [{"id": saved["id"], "rules": ["Must not move"]}]}
-    )
-    assert failed.status_code == 404
-    assert (await client.get(first)).json() == {"lists": [saved]}
-    assert (await client.get(second)).json() == {"lists": []}
+# Проверяет общий список у магазинов, явную отвязку и очистку FK при удалении списка.
+async def test_stores_can_share_a_rules_list(client, seeded):
+    group_id = seeded["group_a"]
+    created = await client.post("/rules-lists", json={"name": "Shared", "group_id": group_id})
+    assert created.status_code == 201, created.text
+    list_id = created.json()["id"]
+    data = {"address": "Shared store", "group_id": group_id}
+    first = await client.post("/stores", json={**data, "rules_list_id": list_id})
+    assert first.status_code == 201, first.text
+    first_path = f"/stores/{first.json()['id']}"
+    second_path = f"/stores/{seeded['stores'][0]}"
+    second_data = {"address": "Central", "group_id": group_id}
+    second = await client.put(second_path, json={**second_data, "rules_list_id": list_id})
+    assert second.status_code == 200, second.text
+    assert first.json()["rules_list_id"] == second.json()["rules_list_id"] == list_id
+    assert (await client.put(first_path, json=data)).json()["rules_list_id"] == list_id
+    assert (await client.put(first_path, json={**data, "rules_list_id": None})).json()[
+        "rules_list_id"
+    ] is None
+    assert (await client.get(second_path)).json()["rules_list_id"] == list_id
+    assert (await client.delete(f"/rules-lists/{list_id}")).status_code == 204
+    assert (await client.get(second_path)).json()["rules_list_id"] is None
 
 
 # Проверяет неверный диапазон дат и отклонение устаревшего multi-upload запроса.

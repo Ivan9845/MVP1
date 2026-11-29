@@ -57,8 +57,9 @@ async def security_data(db, auth_users):
                 tasks=[],
             )
             rules = RulesList(
-                store_id=store.id, group_id=group_id, rules=[Rule(rule=f"Rule {index}")]
+                name=f"Rules {index}", group_id=group_id, rules=[Rule(rule=f"Rule {index}")]
             )
+            store.rules_list = rules
             session.add_all([product, salesman, rules])
             await session.flush()
             sale = Sale(
@@ -179,8 +180,11 @@ async def test_http_read_matrix_total_filters_foreign_id_and_children(
         assert [row["id"] for row in filtered.json()["items"]] == expected
     tasks = await raw_client.get("/stores/tasks", headers=auth_headers(name))
     assert tasks.status_code == 200 and tasks.json()["total"] == len(indices)
-    for index, id in enumerate(security_data[Store]):
-        response = await raw_client.get(f"/stores/{id}/rules", headers=auth_headers(name))
+    lists = await raw_client.get("/rules-lists", headers=auth_headers(name))
+    assert lists.status_code == 200
+    assert [item["id"] for item in lists.json()] == [security_data[RulesList][i] for i in indices]
+    for index, id in enumerate(security_data[RulesList]):
+        response = await raw_client.get(f"/rules-lists/{id}", headers=auth_headers(name))
         assert response.status_code == (200 if index in indices else 404)
     for index, id in enumerate(security_data[Salesman]):
         response = await raw_client.get(f"/salesmen/{id}/achievements", headers=auth_headers(name))
@@ -331,8 +335,6 @@ async def test_exists_filters_and_tag_reads_cannot_infer_hidden_links(
     assert response.status_code == 200, response.text
     assert response.json() == [{"id": visible_tag_id, "name": "Visible tag"}]
     assert (await raw_client.get(other, headers=auth_headers())).status_code == 404
-    catalog = await raw_client.get("/tags", headers=auth_headers())
-    assert {tag["name"] for tag in catalog.json()["items"]} == {"Visible tag", "Hidden tag"}
     response = await raw_client.get(
         "/stores/tasks",
         params={"filter_store_id[]": security_data[Store][1]},
@@ -341,6 +343,7 @@ async def test_exists_filters_and_tag_reads_cannot_infer_hidden_links(
     assert response.status_code == 200, response.text
     assert response.json()["total"] == 0
     async with db.session(context(auth_users, "user_a")) as session:
+        assert set(await session.scalars(select(Tag.name))) == {"Visible tag", "Hidden tag"}
         with pytest.raises(PermissionDenied):
             await session.scalar(select(Tag).where(Tag.products.any()))
         assert [
@@ -351,56 +354,85 @@ async def test_exists_filters_and_tag_reads_cannot_infer_hidden_links(
 
 # Проверяет создание тегов обычным пользователем только при доступе к объекту.
 async def test_tag_assignment_by_name_requires_access_to_the_object(
-    raw_client, auth_headers, security_data
+    raw_client, auth_headers, security_data, db
 ):
     headers = auth_headers()
     own = f"/products/{security_data[Product][0]}/tags"
     other = f"/products/{security_data[Product][1]}/tags"
-    added = await raw_client.post(own, json={"name": "Added by user"}, headers=headers)
+    added = await raw_client.put(own, json={"tags": ["Added by user"]}, headers=headers)
     assert added.status_code == 200, added.text
     assert [tag["name"] for tag in added.json()] == ["Added by user"]
     replaced = await raw_client.put(own, json={"tags": ["Replaced by user"]}, headers=headers)
     assert replaced.status_code == 200, replaced.text
     assert [tag["name"] for tag in replaced.json()] == ["Replaced by user"]
 
-    denied_add = await raw_client.post(other, json={"name": "Denied add"}, headers=headers)
+    async with db.system_session() as session:
+        session.add(Tag(name="Unassigned"))
+        await session.commit()
     denied_replace = await raw_client.put(other, json={"tags": ["Denied replace"]}, headers=headers)
-    assert denied_add.status_code == 404 and denied_replace.status_code == 404
+    assert denied_replace.status_code == 404
     assert (await raw_client.get(own, headers=headers)).json() == replaced.json()
     assert (await raw_client.get(other, headers=auth_headers("user_b"))).json() == []
-    catalog = await raw_client.get("/tags", headers=auth_headers("user_empty"))
-    assert {tag["name"] for tag in catalog.json()["items"]} == {"Added by user", "Replaced by user"}
+    async with db.system_session() as session:
+        assert set(await session.scalars(select(Tag.name))) == {"Replaced by user", "Unassigned"}
 
 
-# Проверяет одновременное создание тега с одним именем для двух объектов.
-async def test_parallel_tag_assignments_reuse_one_name(
-    raw_client, auth_headers, security_data, monkeypatch
+# Проверяет удаление лишних тегов с учётом связей всех типов и групп.
+async def test_tag_cleanup_preserves_links_in_hidden_groups(
+    raw_client, auth_headers, security_data, db
 ):
-    barrier = asyncio.Barrier(2)
-    insert_names = tag_service.insert_tag_names
+    models = (Store, Product, Sale, Salesman)
+    async with db.system_session() as session:
+        for model in models:
+            hidden = await session.get(model, security_data[model][1])
+            session.add(Tag(name=model.__name__, **{model.__tablename__: [hidden]}))
+        session.add(Tag(name="Unused before replacement"))
+        await session.commit()
 
-    async def synchronized_insert(session, item, names):
-        await barrier.wait()
-        await insert_names(session, item, names)
+    own_store = f"/stores/{security_data[Store][0]}/tags"
+    response = await raw_client.put(own_store, json={"tags": []}, headers=auth_headers())
+    assert response.status_code == 200, response.text
+    assert response.json() == []
+    async with db.system_session() as session:
+        assert set(await session.scalars(select(Tag.name))) == {model.__name__ for model in models}
 
-    monkeypatch.setattr(tag_service, "insert_tag_names", synchronized_insert)
+
+# Проверяет сохранность общего тега при параллельной замене и очистке.
+@pytest.mark.parametrize("remove_store_tag", [False, True])
+async def test_parallel_tag_assignments_reuse_one_name(
+    raw_client, auth_headers, security_data, db, monkeypatch, remove_store_tag
+):
     own_store = f"/stores/{security_data[Store][0]}/tags"
     own_product = f"/products/{security_data[Product][0]}/tags"
     headers = auth_headers()
-    added, replaced = await asyncio.wait_for(
+    tag_names = ["Parallel tag"]
+    if remove_store_tag:
+        initial = await raw_client.put(own_store, json={"tags": tag_names}, headers=headers)
+        assert initial.status_code == 200, initial.text
+    barrier = asyncio.Barrier(2)
+    lock_catalog = tag_service.lock_tag_catalog
+
+    async def synchronized_lock(session):
+        await barrier.wait()
+        await lock_catalog(session)
+
+    monkeypatch.setattr(tag_service, "lock_tag_catalog", synchronized_lock)
+    store_tags, product_tags = await asyncio.wait_for(
         asyncio.gather(
-            raw_client.post(own_store, json={"name": "Parallel tag"}, headers=headers),
-            raw_client.put(own_product, json={"tags": ["Parallel tag"]}, headers=headers),
+            raw_client.put(
+                own_store, json={"tags": [] if remove_store_tag else tag_names}, headers=headers
+            ),
+            raw_client.put(own_product, json={"tags": tag_names}, headers=headers),
         ),
         timeout=10,
     )
-    assert added.status_code == 200, added.text
-    assert replaced.status_code == 200, replaced.text
-    (tag,) = added.json()
+    assert store_tags.status_code == 200, store_tags.text
+    assert product_tags.status_code == 200, product_tags.text
+    (tag,) = product_tags.json()
     assert tag["name"] == "Parallel tag"
-    assert replaced.json() == [tag]
-    catalog = await raw_client.get("/tags", headers=headers)
-    assert catalog.json()["items"] == [tag]
+    assert store_tags.json() == ([] if remove_store_tag else [tag])
+    async with db.system_session() as session:
+        assert list(await session.scalars(select(Tag.id))) == [tag["id"]]
 
 
 # Проверяет запись, смену группы и атомарный отказ при недоступной связи.
@@ -483,10 +515,6 @@ async def test_writes_group_transfer_and_forbidden_relationships_are_atomic(
 async def test_catalogs_and_user_membership_require_admin(
     raw_client, auth_headers, auth_users, db, security_data
 ):
-    assert (await raw_client.get("/tags", headers=auth_headers())).status_code == 200
-    assert (
-        await raw_client.post("/tags", json={"name": "New"}, headers=auth_headers())
-    ).status_code == 403
     async with db.session(context(auth_users, "user_a")) as session:
         session.add(Tag(name="Unattached tag"))
         with pytest.raises(PermissionDenied):

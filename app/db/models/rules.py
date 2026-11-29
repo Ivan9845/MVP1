@@ -1,4 +1,4 @@
-# Описывает списки правил магазина и отдельные правила внутри этих списков.
+# Описывает списки правил для магазинов и отдельные правила внутри списков.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -16,12 +16,18 @@ if TYPE_CHECKING:
 class RulesList(Base):
     __tablename__ = "rules_lists"
     id: Mapped[int] = mapped_column(primary_key=True)
-    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), index=True)
+    name: Mapped[str] = mapped_column(Text)
     group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), index=True)
-    store: Mapped[Store] = relationship(back_populates="rules_lists", lazy="raise")
     group: Mapped[Group] = relationship(lazy="raise")
+    stores: Mapped[list[Store]] = relationship(
+        back_populates="rules_list", lazy="raise", passive_deletes="all"
+    )
     rules: Mapped[list[Rule]] = relationship(
-        back_populates="rules_list", lazy="raise", cascade="all, delete-orphan", order_by="Rule.id"
+        back_populates="rules_list",
+        lazy="raise",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="Rule.id",
     )
 
 

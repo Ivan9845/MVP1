@@ -9,7 +9,12 @@ async def test_store_create_get_and_full_update(client, seeded):
     )
     assert created.status_code == 201, created.text
     store = created.json()
-    assert store == {"id": store["id"], "address": "New address", "group_id": seeded["group_a"]}
+    assert store == {
+        "id": store["id"],
+        "address": "New address",
+        "group_id": seeded["group_a"],
+        "rules_list_id": None,
+    }
     assert (await client.get(f"/stores/{store['id']}")).json() == store
     updated = await client.put(
         f"/stores/{store['id']}",
@@ -26,7 +31,7 @@ async def test_store_list_default_and_page_totals(client, seeded):
     assert default.status_code == 200, default.text
     assert default.json() == {
         "items": [
-            {"id": store_id, "address": address, "group_id": seeded[group]}
+            {"id": store_id, "address": address, "group_id": seeded[group], "rules_list_id": None}
             for store_id, address, group in zip(
                 seeded["stores"],
                 ("Central", "North", "Eastern Central", "Southern Central"),
